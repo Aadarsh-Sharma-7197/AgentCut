@@ -30,6 +30,11 @@ export function cloneTimeline(timeline: Timeline): Timeline {
 export function areTimelinesEquivalent(a: Timeline, b: Timeline): boolean {
   if (a === b) return true;
   if (
+    JSON.stringify(a.settings.captionEdits ?? []) !== JSON.stringify(b.settings.captionEdits ?? []) ||
+    Boolean(a.settings.monochrome) !== Boolean(b.settings.monochrome) ||
+    Boolean(a.settings.dipToBlack) !== Boolean(b.settings.dipToBlack) ||
+    Boolean(a.settings.slowPushIn) !== Boolean(b.settings.slowPushIn) ||
+    Boolean(a.settings.floatingCaptions) !== Boolean(b.settings.floatingCaptions) ||
     a.settings.frameRate !== b.settings.frameRate ||
     a.settings.width !== b.settings.width ||
     a.settings.height !== b.settings.height
@@ -46,6 +51,7 @@ export function areTimelinesEquivalent(a: Timeline, b: Timeline): boolean {
       tA.name !== tB.name ||
       tA.index !== tB.index ||
       tA.type !== tB.type ||
+      tA.role !== tB.role ||
       tA.enabled !== tB.enabled ||
       tA.clips.length !== tB.clips.length
     ) {

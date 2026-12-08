@@ -1,0 +1,22 @@
+.effect-library{padding:16px;color:var(--ac-ink);container-type:inline-size}
+.effect-library h3{font-size:1rem;font-weight:570;letter-spacing:-.025em;margin-bottom:12px}
+.effect-library header>div{display:inline-flex;gap:2px;background:#121615;padding:3px;border:1px solid var(--desk-line);border-radius:7px}
+.effect-library button{background:transparent;color:var(--desk-muted);border:0;border-radius:4px;padding:5px 10px;cursor:pointer;font:inherit;font-size:.76rem}
+.effect-library button[aria-pressed=true]{background:#343c34;color:var(--ac-ink)}
+.effect-library p,.effect-detail{color:var(--desk-muted);font-size:.75rem;line-height:1.4}
+.effect-library p{margin-top:12px}.effect-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:15px;align-items:stretch}
+.effect-tile{position:relative;display:flex;flex-direction:column;gap:8px;min-width:0;padding:5px 5px 10px;background:#202527;border:1px solid #404747;border-radius:8px;cursor:pointer}
+.effect-tile[data-applied=true]{border-color:var(--ac-accent);background:#262f27}.effect-tile:focus-within{outline:2px solid var(--ac-accent);outline-offset:2px}
+.effect-tile input{position:absolute;z-index:2;right:9px;top:9px;accent-color:var(--ac-accent);width:15px;height:15px}
+.effect-shot{position:relative;display:block;aspect-ratio:1.65;overflow:hidden;background:#050606;border-radius:4px}
+.effect-shot i{display:block;width:100%;height:100%;background:url('/earthrise.jpg') 52% 70%/120% auto no-repeat}
+.effect-tile[data-effect=monochrome] i{filter:grayscale(1)}.effect-tile[data-effect=slowPushIn] i{transform:scale(1.2)}.effect-tile[data-effect=dipToBlack] i{opacity:.58}
+.effect-shot b{position:absolute;bottom:9%;left:0;width:100%;text-align:center;color:white;text-shadow:0 1px 3px black;font-size:.68rem}
+.effect-label,.effect-detail{padding-inline:3px}.effect-label{display:grid;gap:2px}.effect-label small{color:#afbdaf;font-size:.66rem}.effect-label strong{font-weight:570;font-size:.83rem;line-height:1.2}
+@media(prefers-reduced-motion:no-preference){
+.effect-tile[data-effect=slowPushIn]:is(:hover,:focus-within) i{animation:effect-zoom 2s ease-in-out infinite alternate}
+.effect-tile[data-effect=dipToBlack]:is(:hover,:focus-within) i{animation:effect-dip 2.2s ease-in-out infinite}
+.effect-tile[data-effect=floatingCaptions]:is(:hover,:focus-within) b{animation:effect-rise 2s ease-out infinite}
+.effect-tile[data-effect=monochrome]:is(:hover,:focus-within) i{animation:effect-gray 2s ease-in-out infinite alternate}}
+@keyframes effect-zoom{from{transform:scale(1)}to{transform:scale(1.35)}}@keyframes effect-dip{0%,100%{opacity:1}50%{opacity:0}}@keyframes effect-rise{0%{opacity:0;transform:translateY(65%)}30%,100%{opacity:1;transform:none}}@keyframes effect-gray{from{filter:grayscale(0)}to{filter:grayscale(1)}}
+@container(max-width:220px){.effect-grid{grid-template-columns:1fr}}

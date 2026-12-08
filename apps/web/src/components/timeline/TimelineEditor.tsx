@@ -7,6 +7,10 @@ import {
   trimClip,
   deleteClip,
   addTrack,
+  addClip,
+  addBrollOverlay,
+  findActiveVideoClipAtTime,
+  createEmptyTimeline,
   renameTrack,
   reorderTrack,
   deleteTrack,
@@ -25,6 +29,8 @@ import {
   formatClipDuration,
   DEFAULT_ZOOM
 } from "../../utils/timelineCalculations";
+import { EffectLibrary } from "./EffectLibrary";
+import { TimelineVersions } from "./TimelineVersions";
 import { TimelinePreview } from "./TimelinePreview";
 import { TimelineToolbar, type SaveStatus } from "./TimelineToolbar";
 import { TimelineRuler } from "./TimelineRuler";
@@ -34,11 +40,17 @@ import { TimelineExportModal } from "./TimelineExportModal";
 import { AgentAssistantPanel } from "../agent/AgentAssistantPanel";
 import type { ApproveAgentRequestResponse } from "../../api/agent";
 import "./timeline.css";
+import { SourceAnalysis } from "../SourceAnalysis";
+import type { SourceRange } from "../SourceMoments";
 
 interface TimelineEditorProps {
   projectId: string;
   mediaAssets: MediaAsset[];
   selectedAssetId?: string;
+  onSelectAsset: (asset: MediaAsset) => void;
+  onImport: () => void;
+  isUploading: boolean;
+  isLoadingMedia: boolean;
 }
 
 interface DragState {
@@ -66,7 +78,7 @@ interface TrimState {
 export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   projectId,
   mediaAssets,
-  selectedAssetId
+  selectedAssetId, onSelectAsset, onImport, isUploading, isLoadingMedia
 }) => {
   const [timeline, setTimeline] = useState<Timeline | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -97,6 +109,21 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const saveQueueRef = useRef<TimelineSaveQueue | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
+  const [visiblePixels,setVisiblePixels] = useState<[number,number]>([0,2500]);
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const sync = () => {
+      const left = Math.max(0,Math.floor(el.scrollLeft/512)*512-512);
+      const right = left+el.clientWidth+1536;
+      setVisiblePixels(old => old[0]===left && old[1]===right ? old : [left,right]);
+    };
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(el);
+    el.addEventListener("scroll",sync,{passive:true});
+    return () => {observer.disconnect();el.removeEventListener("scroll",sync);};
+  },[!!timeline]);
   // Undo/Redo history
   const historyRef = useRef<TimelineHistory>(new TimelineHistory({ maxHistory: 50 }));
   const [canUndo, setCanUndo] = useState<boolean>(false);
@@ -106,6 +133,9 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
 
   // Agent Assistant dock state
+  const [sidePanel, setSidePanel] = useState<"agent" | "inspector" | "effects" | "source">("agent");
+  const [binView, setBinView] = useState<"media" | "index">("media");
+  const [sourceQuery, setSourceQuery] = useState("");
   const [isAgentOpen, setIsAgentOpen] = useState<boolean>(true);
   const [isAgentExecuting, setIsAgentExecuting] = useState<boolean>(false);
   const lastSynchronizedExecutionId = useRef<string | null>(null);
@@ -117,6 +147,50 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     }
   }, []);
 
+  const hasAutoInitialized = useRef(false);
+
+  const handleInitializeTimeline = useCallback(
+    async (assetsToUse: MediaAsset[]) => {
+      if (!assetsToUse || assetsToUse.length === 0) return;
+      setIsLoading(true);
+      setError(null);
+      hasAutoInitialized.current = true;
+      try {
+        const primaryAsset = assetsToUse[0];
+        const duration = primaryAsset.duration || 10;
+        const baseTl = createEmptyTimeline({
+          projectId,
+          settings: {
+            frameRate: 30,
+            width: primaryAsset.width || 1920,
+            height: primaryAsset.height || 1080
+          }
+        });
+        const withTrack = addTrack(baseTl, { name: "Video 1", type: "video" });
+        const initialTimeline = addClip(withTrack, {
+          trackId: withTrack.tracks[0].id,
+          assetId: primaryAsset.id,
+          sourceStart: 0,
+          sourceEnd: duration,
+          timelineStart: 0,
+          name: primaryAsset.originalName || "Video Clip"
+        });
+
+        const saved = await saveProjectTimeline(projectId, initialTimeline);
+        setTimeline(saved);
+        historyRef.current.init(saved);
+        updateHistoryFlags();
+        saveQueueRef.current?.setLastSavedTimeline(saved);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "Failed to initialize timeline.";
+        setError(msg);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [projectId, updateHistoryFlags]
+  );
+
   const loadTimeline = useCallback(async () => {
     setIsLoading(true);
     setError(null);
@@ -127,6 +201,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       const data = await fetchProjectTimeline(projectId);
       setTimeline(data);
       if (data) {
+        hasAutoInitialized.current = true;
         historyRef.current.init(data);
         updateHistoryFlags();
         saveQueueRef.current?.setLastSavedTimeline(data);
@@ -142,6 +217,12 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   useEffect(() => {
     loadTimeline();
   }, [loadTimeline]);
+
+  useEffect(() => {
+    if (!timeline && !error && !isLoading && mediaAssets.length > 0 && !hasAutoInitialized.current) {
+      handleInitializeTimeline(mediaAssets);
+    }
+  }, [timeline, error, isLoading, mediaAssets, handleInitializeTimeline]);
 
   /**
    * Prepares the editor before an agent approval request is sent to the backend.
@@ -236,9 +317,11 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     [timelineDuration]
   );
 
+  const lastSoughtAsset = useRef<string>();
   // When selectedAssetId is passed from Media Library, seek playhead to its clip on timeline
   useEffect(() => {
-    if (!selectedAssetId || !timeline) return;
+    if (!selectedAssetId || !timeline || lastSoughtAsset.current === selectedAssetId) return;
+    lastSoughtAsset.current = selectedAssetId;
     for (const track of timeline.tracks) {
       const match = track.clips.find((c) => c.assetId === selectedAssetId);
       if (match) {
@@ -535,6 +618,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       if (
         target &&
         (target.tagName === "INPUT" ||
+          target.closest("button, select, [role=dialog]") ||
           target.tagName === "TEXTAREA" ||
           target.isContentEditable)
       ) {
@@ -840,66 +924,125 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     setDragState(null);
   };
 
-  // Loading state
-  if (isLoading) {
-    return (
-      <div className="timeline-editor-wrapper">
-        <div className="timeline-toolbar">
-          <div className="timeline-toolbar-left">
-            <h3 className="timeline-title">Timeline</h3>
-          </div>
-        </div>
-        <div style={{ padding: "2.5rem 1rem", textAlign: "center" }}>
-          <div className="spinner" style={{ margin: "0 auto 1rem" }}></div>
-          <p style={{ color: "var(--text-secondary)", fontSize: "0.9rem" }}>Loading timeline...</p>
-        </div>
-      </div>
-    );
+  const frameRate = timeline?.settings?.frameRate ?? 30;
+  const selectedSource = mediaAssets.find(asset => asset.id === selectedAssetId);
+  const visibleAssets = mediaAssets.filter(asset => asset.originalName.toLowerCase().includes(sourceQuery.trim().toLowerCase()));
+  const editIndex = (timeline?.tracks ?? []).flatMap(track => track.clips.map(clip => ({clip, track})))
+    .sort((a,b) => a.clip.timelineStart - b.clip.timelineStart);
+  function updateSettings(changes: Partial<Timeline["settings"]>) {
+    if (!timeline || isAgentExecuting) return;
+    const updated = {...timeline,settings:{...timeline.settings,...changes}};
+    historyRef.current.push(updated);
+    updateHistoryFlags();
+    persistTimeline(updated);
   }
-
-  // Error state
-  if (error) {
-    return (
-      <div className="timeline-editor-wrapper">
-        <div className="timeline-toolbar">
-          <div className="timeline-toolbar-left">
-            <h3 className="timeline-title">Timeline</h3>
-          </div>
-        </div>
-        <div style={{ padding: "2rem 1.5rem" }}>
-          <div className="error-banner">
-            <div className="error-content">
-              <span>⚠️</span>
-              <span>{error}</span>
-            </div>
-            <button className="btn btn-secondary" onClick={loadTimeline}>
-              Retry
-            </button>
-          </div>
-        </div>
-      </div>
-    );
+  function duplicateSelectedClip() {
+    if (!timeline || !selectedClipInfo || isAgentExecuting) return;
+    const { clip, track } = selectedClipInfo;
+    const start = track.clips.reduce((end, item) => Math.max(end, item.timelineStart + item.sourceEnd - item.sourceStart), 0);
+    try {
+      const id = crypto.randomUUID();
+      const next = addClip(timeline, { ...clip, id, timelineStart: start }, { assets: mediaAssets });
+      historyRef.current.push(next);
+      updateHistoryFlags();
+      persistTimeline(next);
+      setSelectedClipId(id);
+      handleSeek(start);
+    } catch (err) {
+      setNoticeMessage(err instanceof Error ? err.message : "Could not duplicate the selected clip.");
+    }
   }
-
-  // Empty state: No timeline exists for project yet
-  if (!timeline) {
-    return (
-      <div className="timeline-empty-card">
-        <div className="timeline-empty-icon">🎞️</div>
-        <h4 className="timeline-empty-title">No Timeline Created Yet</h4>
-        <p className="timeline-empty-desc">
-          This project does not have a saved timeline. A timeline will be created when editing starts or when clips are assembled.
-        </p>
-      </div>
-    );
+  function coverWithBroll() {
+    if (!timeline || !selectedSource || isAgentExecuting) return;
+    const base = {...timeline, tracks: timeline.tracks.filter(t => t.role !== "broll")};
+    const shot = findActiveVideoClipAtTime(base, currentTime);
+    if (!shot) {
+      setNoticeMessage("Place the playhead on the shot you want to cover.");
+      return;
+    }
+    const id = crypto.randomUUID();
+    try {
+      const next = addBrollOverlay(timeline, {id, assetId:selectedSource.id, timelineStart:currentTime,
+        sourceStart:0, sourceEnd:Math.min(selectedSource.duration, shot.timeRemainingInClip), name:selectedSource.originalName}, {assets:mediaAssets});
+      historyRef.current.push(next);
+      updateHistoryFlags();
+      persistTimeline(next);
+      setSelectedClipId(id);
+    } catch (error) {
+      setNoticeMessage(error instanceof Error ? error.message : "Could not add B-roll.");
+    }
   }
-
-  const frameRate = timeline.settings?.frameRate || 30;
-
+  function appendSource(range?: SourceRange, insertAtPlayhead = false) {
+    if (!timeline || !selectedSource || isAgentExecuting) return false;
+    try {
+      let base = timeline;
+      const populated = base.tracks.filter(item => item.clips.length);
+      if (insertAtPlayhead && (populated.length > 1 || populated.some(item => item.type !== "video" || item.enabled === false))) {
+        throw new Error("Insert shot needs a single populated video track so other layers stay in sync.");
+      }
+      let track = insertAtPlayhead ? populated[0] : undefined;
+      track ??= base.tracks.find(item => item.type === "video" && item.role !== "broll" && item.enabled !== false);
+      if (!track) {
+        base = addTrack(base, { type: "video", name: generateDefaultTrackName(base, "video") });
+        track = base.tracks[base.tracks.length - 1];
+      }
+      const start = insertAtPlayhead ? currentTime : getTimelineDuration(base);
+      const sourceStart = range?.start ?? 0;
+      const sourceEnd = Math.min(range?.end ?? selectedSource.duration, selectedSource.duration);
+      if (insertAtPlayhead) {
+        const crossing = track.clips.find(c => c.timelineStart < start && c.timelineStart + c.sourceEnd - c.sourceStart > start);
+        if (crossing) base = splitClipWithResult(base, crossing.id, start, { assets: mediaAssets }).timeline;
+        const targetId = track.id;
+        base = { ...base, tracks: base.tracks.map(item => item.id !== targetId ? item : {
+          ...item, clips: item.clips.map(c => c.timelineStart < start ? c : { ...c, timelineStart: c.timelineStart + sourceEnd - sourceStart })
+        }) };
+      }
+      const id = crypto.randomUUID();
+      const updated = addClip(base, { id, trackId: track.id, assetId: selectedSource.id, sourceStart, sourceEnd,
+        timelineStart: start, name: range?.name ?? selectedSource.originalName }, { assets: mediaAssets });
+      historyRef.current.push(updated);
+      updateHistoryFlags();
+      persistTimeline(updated);
+      setSelectedClipId(id);
+      handleSeek(start);
+      return true;
+    } catch (err) {
+      setNoticeMessage(err instanceof Error ? err.message : "Could not append the source.");
+      return false;
+    }
+  }
   return (
-    <div className="timeline-section-container">
-      {/* Synchronized Timeline Video Preview Player */}
-      <TimelinePreview
+    <div className={`editing-desk ${isAgentOpen ? "" : "agent-collapsed"}`}>
+      <aside className="source-bin" aria-label="Source media">
+        <header className="dock-heading desk-tabs" aria-label="Source browser">
+          <button aria-pressed={binView === "media"} onClick={()=>setBinView("media")}>Media bin</button>
+          <button aria-pressed={binView === "index"} onClick={()=>setBinView("index")}>Edit index</button>
+        </header>
+        {binView === "index" ? <div className="desk-index">
+          {editIndex.map(({clip,track})=><button key={clip.id} aria-pressed={selectedClipId===clip.id} onClick={()=>{
+            handleSelectClip(clip.id); handleSeek(clip.timelineStart); setIsPlaying(false); setIsAgentOpen(true); setSidePanel("inspector");
+          }}><time>{formatTimeCode(clip.timelineStart)}</time><span>{clip.name || assetNames[clip.assetId] || track.name}</span></button>)}
+          {!editIndex.length && <p>Clips appear here in playback order.</p>}
+        </div> : <>
+        <button className="import-source" onClick={onImport} disabled={isUploading}>{isUploading ? "Importing…" : "+ Import footage"}</button>
+        {mediaAssets.length > 0 && <input aria-label="Search media" className="desk-search" placeholder="Search media…" type="search" value={sourceQuery} onChange={e=>setSourceQuery(e.target.value)}/>}
+        <div className="source-list">
+          {mediaAssets.length > 0 && !visibleAssets.length && <small>No matching clips.</small>}
+          {isLoadingMedia && <small>Loading media…</small>}
+          {!isLoadingMedia && !mediaAssets.length && <small>Your imported clips appear here.</small>}
+          {visibleAssets.map(asset => <button key={asset.id} className="source-row" aria-pressed={asset.id === selectedAssetId} onClick={() => { lastSoughtAsset.current = asset.id; onSelectAsset(asset); setIsAgentOpen(true); setSidePanel("source"); }}>
+            <span className="source-frame" aria-hidden="true">▷</span>
+            <span><strong>{asset.originalName}</strong><small>{asset.width} × {asset.height} · {formatTimeCode(asset.duration)}</small></span>
+          </button>)}
+        </div>
+        </>}
+      </aside>
+      <section className="monitor-dock" aria-label="Program monitor">
+        <header className="dock-heading"><h2>Program monitor</h2>
+          <div><button className="agent-toggle" aria-expanded={isAgentOpen} onClick={() => setIsAgentOpen(value => !value)}>{isAgentOpen ? "Hide sidebar" : "Show sidebar"}</button>
+          <button className="desk-export" disabled={!timeline} onClick={() => setIsExportModalOpen(true)}>Export MP4</button></div>
+        </header>
+        {timeline ? (<TimelinePreview
         projectId={projectId}
         timeline={timeline}
         currentTime={currentTime}
@@ -911,13 +1054,78 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         frameRate={frameRate}
       />
 
-      <div className="timeline-editor-wrapper">
+) : <div className="empty-monitor"><span className="monitor-frame" aria-hidden="true">▷</span>
+          <strong>{isLoading ? "Loading sequence…" : "No footage in sequence"}</strong><small>Import a source clip to preview your edit.</small></div>}
+      </section>
+      <aside className="agent-dock" hidden={!isAgentOpen} aria-label="Editing sidebar">
+        <header className="dock-heading desk-tabs" aria-label="Editing tools">
+          <button aria-pressed={sidePanel==="agent"} onClick={()=>setSidePanel("agent")}>Edit agent</button>
+          <button aria-pressed={sidePanel==="source"} onClick={()=>setSidePanel("source")}>Source</button>
+          <button aria-pressed={sidePanel==="effects"} onClick={()=>setSidePanel("effects")}>Effects</button>
+          <button aria-pressed={sidePanel==="inspector"} onClick={()=>setSidePanel("inspector")}>Inspector</button>
+        </header>
+        {sidePanel === "source" && <section className="source-inspector" aria-label="Source tools">
+          {selectedSource ? <>
+            <header className="source-identity">
+              <h3>{selectedSource.originalName}</h3>
+              <p>{[selectedSource.videoCodec?.toUpperCase(), selectedSource.width && selectedSource.height
+                ? `${selectedSource.width} × ${selectedSource.height}` : null,
+                selectedSource.frameRate && `${selectedSource.frameRate} fps`].filter(Boolean).join(" · ")}</p>
+            </header>
+            <h4>Timeline placement</h4>
+            <div className="source-placement">
+              <button disabled={!timeline || isAgentExecuting} onClick={() => appendSource()}>
+                <i aria-hidden="true" className="placement-glyph append"/><span>Append to timeline</span><small>End</small>
+              </button>
+              <button disabled={!timeline || isAgentExecuting} onClick={() => appendSource(undefined, true)}
+                title="Insert the source and shift later clips">
+                <i aria-hidden="true" className="placement-glyph insert"/><span>Insert shot</span><small>Playhead</small>
+              </button>
+              <button disabled={!timeline || isAgentExecuting} onClick={coverWithBroll}
+                title="Cover the picture and retain the original dialogue">
+                <i aria-hidden="true" className="placement-glyph overlay"/><span>Add B-roll</span><small>Playhead</small>
+              </button>
+            </div>
+            <SourceAnalysis key={selectedSource.id} projectId={projectId} assetId={selectedSource.id}
+              canAppend={!!timeline && !isAgentExecuting} onAppend={appendSource}/>
+          </> : <p>Select a clip in the media bin to edit or analyze it.</p>}
+        </section>}
+        {sidePanel === "effects" && <EffectLibrary settings={timeline?.settings} locked={isAgentExecuting} onChange={updateSettings}/>}
+        {sidePanel === "inspector" && <div className="desk-inspector">
+          <h3>Sequence format</h3>
+          {timeline ? <>
+            <label>Frame rate<select disabled={isAgentExecuting} value={frameRate} onChange={e=>updateSettings({frameRate:Number(e.target.value)})}>
+              {Array.from(new Set([24,25,30,50,60,frameRate])).sort((a,b)=>a-b).map(rate=><option key={rate} value={rate}>{rate} fps</option>)}
+            </select></label>
+            <label>Frame size<select disabled={isAgentExecuting} value={timeline.settings.width+"x"+timeline.settings.height} onChange={e=>{
+              const [width,height]=e.target.value.split("x").map(Number); updateSettings({width,height});
+            }}>
+              {Array.from(new Set([timeline.settings.width+"x"+timeline.settings.height,"1920x1080","1080x1920","1080x1080","1280x720"])).map(size=><option key={size} value={size}>{size.replace("x"," × ")}</option>)}
+            </select></label>
+
+            <p>{timeline.tracks.length} tracks · {editIndex.length} clips</p></> : <p>Import footage to set the sequence format.</p>}
+          {timeline && <TimelineVersions timeline={timeline} disabled={isAgentExecuting || saveStatus==="saving" || !!saveQueueRef.current?.isBusy()} onBusy={setIsAgentExecuting}
+            onRestore={saved=>{
+              saveQueueRef.current?.setLastSavedTimeline(saved);
+              historyRef.current.push(saved);updateHistoryFlags();
+              setTimeline(saved);setIsPlaying(false);setCurrentTime(0);setSelectedClipId(null);
+            }}/>}
+          <h3>Selected clip</h3>
+          {selectedClipInfo ? <><strong>{selectedClipInfo.clip.name || assetNames[selectedClipInfo.clip.assetId]}</strong>
+            <dl><dt>Track</dt><dd>{selectedClipInfo.track.name}</dd><dt>Sequence start</dt><dd>{formatTimeCode(selectedClipInfo.clip.timelineStart)}</dd>
+            <dt>Duration</dt><dd>{formatClipDuration(selectedClipInfo.clip.sourceEnd-selectedClipInfo.clip.sourceStart)}</dd>
+            <dt>Source range</dt><dd>{selectedClipInfo.clip.sourceStart.toFixed(2)}–{selectedClipInfo.clip.sourceEnd.toFixed(2)} s</dd></dl>
+            <button className="agent-toggle" onClick={handleDeselect}>Deselect clip</button></> : <p>Select a clip on the timeline or in the edit index to inspect it.</p>}
+        </div>}
+        <div hidden={sidePanel!=="agent"}><AgentAssistantPanel selection={{playhead:currentTime, revision:timeline?.revision ?? 1,
+          sourceId:selectedAssetId, clipId:selectedClipId ?? undefined, visibleSourceIds:visibleAssets.slice(0,32).map(asset=>asset.id)}} projectId={projectId} timeline={timeline} mediaAssets={mediaAssets}
+          onApplyExecution={handleApplyAgentExecution} onRefreshTimeline={loadTimeline} onBeforeApprove={handleBeforeApprove}
+          onExecutionStateChange={setIsAgentExecuting} onClose={() => setIsAgentOpen(false)} /></div>
+      </aside>
+      {timeline ? <div className="timeline-editor-wrapper sequence-dock">
         <TimelineToolbar
           frameRate={frameRate}
-          currentTime={currentTime}
           zoom={zoom}
-          isPlaying={isPlaying}
-          onTogglePlay={handleTogglePlay}
           saveStatus={saveStatus}
           saveError={saveError}
           canUndo={canUndo}
@@ -928,97 +1136,12 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
           onSplit={handleSplitClip}
           canDelete={Boolean(selectedClipId)}
           onDelete={handleDeleteSelectedClip}
+          onDuplicate={duplicateSelectedClip}
           onAddTrack={handleAddTrack}
-          onOpenExport={() => setIsExportModalOpen(true)}
-          isAgentOpen={isAgentOpen}
-          onToggleAgent={() => setIsAgentOpen((prev) => !prev)}
           isAgentExecuting={isAgentExecuting}
           onZoomChange={setZoom}
           onResetZoom={handleResetZoom}
         />
-
-        {isAgentOpen && (
-          <AgentAssistantPanel
-            projectId={projectId}
-            timeline={timeline}
-            mediaAssets={mediaAssets}
-            onApplyExecution={handleApplyAgentExecution}
-            onRefreshTimeline={loadTimeline}
-            onBeforeApprove={handleBeforeApprove}
-            onExecutionStateChange={setIsAgentExecuting}
-            onClose={() => setIsAgentOpen(false)}
-          />
-        )}
-
-      {/* Selected Clip Info Inspector */}
-      {selectedClipInfo && (
-        <div className="selected-clip-inspector">
-          <div className="selected-clip-left">
-            <span className="selected-clip-tag">Selected Clip</span>
-            <span
-              className="selected-clip-name"
-              title={selectedClipInfo.clip.name || assetNames[selectedClipInfo.clip.assetId]}
-            >
-              {selectedClipInfo.clip.name ||
-                assetNames[selectedClipInfo.clip.assetId] ||
-                selectedClipInfo.clip.id}
-            </span>
-          </div>
-          <div className="selected-clip-details">
-            <div className="selected-clip-metric">
-              <span className="metric-label">Track:</span>
-              <span className="metric-val">{selectedClipInfo.track.name}</span>
-            </div>
-            <div className="selected-clip-metric">
-              <span className="metric-label">Start:</span>
-              <span className="metric-val">{formatTimeCode(selectedClipInfo.clip.timelineStart)}</span>
-            </div>
-            <div className="selected-clip-metric">
-              <span className="metric-label">Duration:</span>
-              <span className="metric-val">
-                {formatClipDuration(
-                  selectedClipInfo.clip.sourceEnd - selectedClipInfo.clip.sourceStart
-                )}
-              </span>
-            </div>
-            <div className="selected-clip-metric">
-              <span className="metric-label">Source:</span>
-              <span className="metric-val">
-                {selectedClipInfo.clip.sourceStart.toFixed(1)}s–{selectedClipInfo.clip.sourceEnd.toFixed(1)}s
-              </span>
-            </div>
-            <button
-              className="split-inspector-btn"
-              disabled={!canSplit || isAgentExecuting}
-              onClick={handleSplitClip}
-              title={
-                isAgentExecuting
-                  ? "Timeline editing is locked while agent plan executes"
-                  : canSplit
-                  ? `Split at playhead (${formatTimeCode(currentTime)})`
-                  : "Move playhead inside clip to split"
-              }
-            >
-              ✂ Split
-            </button>
-            <button
-              className="delete-inspector-btn"
-              disabled={isAgentExecuting}
-              onClick={handleDeleteSelectedClip}
-              title={
-                isAgentExecuting
-                  ? "Timeline editing is locked while agent plan executes"
-                  : "Delete selected clip (Shortcut: Delete / Backspace)"
-              }
-            >
-              🗑️ Delete
-            </button>
-            <button className="deselect-btn" title="Deselect clip" onClick={handleDeselect}>
-              ✕ Deselect
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Warning Notice Banner (e.g. incompatible track drag) */}
       {noticeMessage && (
@@ -1103,6 +1226,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                     timelineWidth={timelineWidth}
                     assetNames={assetNames}
                     selectedClipId={selectedClipId}
+                    visiblePixels={visiblePixels}
                     draggedClipId={dragState?.hasMoved ? dragState.clip.id : null}
                     draggedTimelineStart={
                       dragState?.hasMoved ? dragState.currentTimelineStart : undefined
@@ -1124,52 +1248,16 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                   />
                 );
               })}
-              <div className="timeline-tracks-footer">
-                <button
-                  type="button"
-                  className="timeline-add-track-footer-btn"
-                  disabled={isAgentExecuting}
-                  onClick={() => handleAddTrack("video")}
-                  title={
-                    isAgentExecuting
-                      ? "Timeline editing is locked while agent plan executes"
-                      : "Add another video track"
-                  }
-                >
-                  ＋ Add Video Track
-                </button>
-                <button
-                  type="button"
-                  className="timeline-add-track-footer-btn"
-                  disabled={isAgentExecuting}
-                  onClick={() => handleAddTrack("audio")}
-                  title={
-                    isAgentExecuting
-                      ? "Timeline editing is locked while agent plan executes"
-                      : "Add another audio track"
-                  }
-                >
-                  ＋ Add Audio Track
-                </button>
-                <button
-                  type="button"
-                  className="timeline-add-track-footer-btn"
-                  disabled={isAgentExecuting}
-                  onClick={() => handleAddTrack("caption")}
-                  title={
-                    isAgentExecuting
-                      ? "Timeline editing is locked while agent plan executes"
-                      : "Add another caption track"
-                  }
-                >
-                  ＋ Add Caption Track
-                </button>
-              </div>
             </>
           )}
         </div>
       </div>
-    </div>
+    </div> : <section className="sequence-dock empty-sequence-dock">
+      <header className="dock-heading"><h2>Timeline</h2><span>00:00.00</span></header>
+      {error ? <div role="alert">{error} <button onClick={loadTimeline}>Retry</button></div> :
+        <p>{isLoading ? "Loading timeline…" : "Import footage to assemble your first sequence."}</p>}
+      {!error && !isLoading && mediaAssets.length > 0 && <button onClick={() => handleInitializeTimeline(mediaAssets)}>Assemble timeline</button>}
+    </section>}
 
     {/* Export to MP4 Modal */}
     <TimelineExportModal

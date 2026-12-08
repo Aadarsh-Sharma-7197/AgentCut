@@ -3,6 +3,7 @@ import type { Project } from "@agentcut/shared";
 
 export interface ProjectDocument {
   _id: ObjectId;
+  ownerId?: string;
   name: string;
   createdAt: Date;
   updatedAt: Date;

@@ -65,9 +65,9 @@
 }
 
 .agent-badge-executing {
-  background-color: #312e81;
-  color: #c7d2fe;
-  border: 1px solid #6366f1;
+  background-color: #394b30;
+  color: #daeacd;
+  border: 1px solid #779563;
 }
 
 .agent-badge-completed {
@@ -143,7 +143,7 @@
 
 /* Plan Review Card */
 .plan-review-card {
-  background-color: #0d1525;
+  background-color: var(--bg-primary);
   border: 1px solid var(--border-light);
   border-radius: var(--radius-sm);
   padding: 1rem;
@@ -170,9 +170,9 @@
   font-family: monospace;
   padding: 0.2rem 0.6rem;
   border-radius: 4px;
-  background-color: #1e293b;
+  background-color: var(--bg-card-hover);
   border: 1px solid var(--border-color);
-  color: #94a3b8;
+  color: var(--text-secondary);
   white-space: nowrap;
 }
 
@@ -302,7 +302,7 @@
 
 .op-explanation {
   font-size: 0.78rem;
-  color: #94a3b8;
+  color: var(--text-secondary);
   font-style: italic;
 }
 
@@ -344,7 +344,7 @@
 
 .op-delta-summary {
   font-size: 0.78rem;
-  color: #38bdf8;
+  color: var(--ac-accent);
   font-weight: 500;
 }
 
@@ -357,7 +357,7 @@
 
 .evidence-chip {
   font-size: 0.68rem;
-  background-color: #1e293b;
+  background-color: var(--bg-card-hover);
   border: 1px solid var(--border-color);
   color: #cbd5e1;
   padding: 0.15rem 0.45rem;
@@ -433,8 +433,8 @@
 
 .agent-status-executing {
   background-color: rgba(99, 102, 241, 0.12);
-  border: 1px solid #6366f1;
-  color: #c7d2fe;
+  border: 1px solid #779563;
+  color: #daeacd;
 }
 
 .agent-status-completed {

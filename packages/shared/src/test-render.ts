@@ -3,6 +3,7 @@ import {
   createEmptyTimeline,
   addTrack,
   addClip,
+  addBrollOverlay,
   splitClipWithResult,
   trimClip,
   moveClip
@@ -40,6 +41,21 @@ export function runRenderTests(): { passed: number; failed: number } {
     timelineStart: 10.0,
     name: "Main Shot"
   };
+
+  test("B-roll covers the picture while preserving the base clip, track identity and timing", () => {
+    const base = addClip(addTrack(createEmptyTimeline({projectId:"project"}), {
+      id:baseClip.trackId, type:"video", name:"Interview"
+    }), baseClip);
+    const cutaway = {assetId:"cutaway", sourceStart:2, sourceEnd:4, timelineStart:12};
+    const edit = addBrollOverlay(base, cutaway);
+    const plan = createRenderPlanFromTimeline(edit);
+    assert.deepStrictEqual(validateRenderPlan(plan).errors, []);
+    assert.strictEqual(plan.duration, 30);
+    assert.strictEqual(plan.tracks[0].role, "broll");
+    assert.deepStrictEqual(edit.tracks[1].clips, base.tracks[0].clips);
+    assert.strictEqual(base.tracks.length, 1);
+    assert.throws(() => addBrollOverlay(edit, cutaway), /already contains B-roll/);
+  });
 
   // Test 1: Converting a valid timeline into a render plan
   test("1. Converting a valid timeline into a render plan", () => {

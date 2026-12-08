@@ -313,6 +313,12 @@ export function deriveOperationDiff(
       };
     }
 
+    case "add_broll_overlay":
+      return {opId:op.id,typeLabel:"B-roll overlay",targetTrackName:"B-roll",rawType:op.type,description:op.description,
+        deltaSummary:`Cover the picture at ${op.timeRange?.timelineStart}s and retain the original audio.`,warnings};
+    case "add_floating_captions":
+      return {opId:op.id,typeLabel:"Floating captions",targetTrackName:"Sequence",rawType:op.type,description:op.description,
+        deltaSummary:"Animate transcribed dialogue in the exported video.",warnings};
     case "delete_clip": {
       if (!clip) {
         warnings.push(`Target clip '${op.clipId || "unknown"}' not found on current timeline.`);

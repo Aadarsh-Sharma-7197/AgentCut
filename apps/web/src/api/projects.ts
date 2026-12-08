@@ -2,6 +2,13 @@ import type { Project, ApiResponse } from "@agentcut/shared";
 
 const API_BASE = "/api/projects";
 
+export async function renameProjectApi(id: string, name: string): Promise<Project> {
+  const res = await fetch(`${API_BASE}/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
+  const body: ApiResponse<Project> = await res.json();
+  if (!res.ok || !body.data) throw new Error(body.error || "Could not rename project.");
+  return body.data;
+}
+
 export async function fetchProjects(): Promise<Project[]> {
   const res = await fetch(API_BASE);
   const json: ApiResponse<Project[]> = await res.json();

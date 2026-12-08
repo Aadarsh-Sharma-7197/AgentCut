@@ -17,11 +17,12 @@ function getCollection(): Collection<ProjectDocument> {
   return getDB().collection<ProjectDocument>(COLLECTION_NAME);
 }
 
-export async function createProject(name: string): Promise<Project> {
+export async function createProject(name: string, ownerId: string): Promise<Project> {
   const collection = getCollection();
   const now = new Date();
 
   const newDoc: Omit<ProjectDocument, "_id"> = {
+    ownerId,
     name: name.trim(),
     createdAt: now,
     updatedAt: now
@@ -36,14 +37,21 @@ export async function createProject(name: string): Promise<Project> {
   return toProjectDTO(createdDoc);
 }
 
-export async function getAllProjects(): Promise<Project[]> {
+export async function getAllProjects(ownerId: string): Promise<Project[]> {
   const collection = getCollection();
   const docs = await collection
-    .find()
+    .find({ownerId})
     .sort({ updatedAt: -1 })
     .toArray();
 
   return docs.map(toProjectDTO);
+}
+
+export async function renameProject(id: string, name: string): Promise<Project | null> {
+  const doc = await getCollection().findOneAndUpdate(
+    { _id: new ObjectId(id) }, { $set: { name, updatedAt: new Date() } }, { returnDocument: "after" }
+  );
+  return doc ? toProjectDTO(doc) : null;
 }
 
 export async function getProjectById(id: string): Promise<Project | null> {

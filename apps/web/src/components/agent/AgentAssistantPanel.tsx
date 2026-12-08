@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import type { AgentRequest, Timeline, MediaAsset } from "@agentcut/shared";
+import type { AgentRequest, Timeline, EditorSelection, MediaAsset } from "@agentcut/shared";
 import {
   createAgentRequestApi,
   getAgentRequestApi,
+  listAgentRequestsApi,
   approveAgentRequestApi,
   rejectAgentRequestApi,
   cancelAgentRequestApi,
@@ -16,6 +17,7 @@ interface AgentAssistantPanelProps {
   projectId: string;
   timeline: Timeline | null;
   mediaAssets: MediaAsset[];
+  selection: EditorSelection;
   onApplyExecution: (res: ApproveAgentRequestResponse) => Promise<void> | void;
   onRefreshTimeline: () => Promise<void> | void;
   onClose?: () => void;
@@ -27,12 +29,28 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
   projectId,
   timeline,
   mediaAssets,
+  selection,
   onApplyExecution,
   onRefreshTimeline,
   onClose,
   onBeforeApprove,
   onExecutionStateChange
 }) => {
+  const [autoApply, setAutoApply] = useState(false);
+  const automaticRequest = useRef<string | null>(null);
+  const applying = useRef(false);
+  const [history, setHistory] = useState<AgentRequest[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  useEffect(() => {
+    if (!historyOpen) return;
+    let current = true;
+    setHistoryError("");
+    listAgentRequestsApi(projectId, { limit: 12 })
+      .then(items => { if (current) setHistory(items); })
+      .catch(() => { if (current) setHistoryError("Command history could not load."); });
+    return () => { current = false; };
+  }, [historyOpen, projectId]);
   const [prompt, setPrompt] = useState("");
   const [activeRequest, setActiveRequest] = useState<AgentRequest | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -121,10 +139,13 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
     [projectId, clearPolling, onExecutionStateChange]
   );
 
+  const pending = !!activeRequest && ["queued", "processing", "executing", "awaiting_approval"].includes(activeRequest.status);
+  const busy = pending || isSubmitting || isApproving;
+
   const handleCreateRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanPrompt = prompt.trim();
-    if (!cleanPrompt || isSubmitting) return;
+    if (!cleanPrompt || busy || !timeline) return;
 
     setIsSubmitting(true);
     setErrorMessage(null);
@@ -133,8 +154,13 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
 
     try {
       const created = await createAgentRequestApi(projectId, {
-        prompt: cleanPrompt
+        prompt: cleanPrompt,
+        selection,
+        replyTo: activeRequest?.status === "completed" && !activeRequest.executionReceipt && activeRequest.result?.summary?.includes("?")
+          ? activeRequest.id : undefined
       });
+      if (!isMountedRef.current) return;
+      automaticRequest.current = autoApply ? created.id : null;
       setActiveRequest(created);
       setPrompt("");
 
@@ -151,20 +177,21 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
     }
   };
 
-  const handleApprove = async () => {
-    if (!activeRequest || isApproving) return;
+  const handleApprove = useCallback(async () => {
+    if (!activeRequest || applying.current) return;
     const plan = activeRequest.editingPlan ?? activeRequest.approvalPlan?.editingPlan;
     if (!plan || !plan.planHash) {
       setErrorMessage("Agent request does not contain a valid hashed editing plan.");
       return;
     }
 
+    applying.current = true;
+    setIsApproving(true);
     try {
       // 1. Drain any in-flight local saves and lock timeline before dispatching CAS approval
       if (onBeforeApprove) {
         await onBeforeApprove();
       }
-      setIsApproving(true);
       onExecutionStateChange?.(true);
       setErrorMessage(null);
 
@@ -190,9 +217,17 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
         setErrorMessage(apiErr.message || "Failed to approve editing plan.");
       }
     } finally {
+      applying.current = false;
       setIsApproving(false);
     }
-  };
+  }, [activeRequest, timeline?.revision, projectId, onApplyExecution, onBeforeApprove, onExecutionStateChange, onRefreshTimeline]);
+
+  useEffect(() => {
+    if (!activeRequest || activeRequest.id !== automaticRequest.current || activeRequest.status !== "awaiting_approval") return;
+    automaticRequest.current = null;
+    const plan = activeRequest.editingPlan ?? activeRequest.approvalPlan?.editingPlan;
+    if (plan?.planHash && timeline && plan.targetTimelineRevision === (timeline.revision ?? 1)) void handleApprove();
+  }, [activeRequest, timeline, handleApprove]);
 
   const handleReject = async () => {
     if (!activeRequest || isApproving) return;
@@ -208,6 +243,7 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
 
   const handleCancelRequest = async () => {
     if (!activeRequest) return;
+    automaticRequest.current = null;
     try {
       const updated = await cancelAgentRequestApi(projectId, activeRequest.id);
       setActiveRequest(updated);
@@ -231,7 +267,7 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
     <div className="agent-assistant-panel" data-testid="agent-assistant-panel">
       <div className="agent-panel-header">
         <div className="agent-title-group">
-          <span className="agent-title">🤖 AI Editing Assistant</span>
+          <span className="agent-title"><i className="agent-sigil" aria-hidden="true">✦</i> Edit agent</span>
           {activeRequest && (
             <span className={`agent-badge agent-badge-${activeRequest.status}`}>
               {activeRequest.status.replace("_", " ")}
@@ -250,34 +286,22 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
         )}
       </div>
 
-      {/* Prompt Form */}
-      <form onSubmit={handleCreateRequest} className="agent-prompt-form">
-        <input
-          type="text"
-          className="agent-prompt-input"
-          placeholder="Describe your editing goal (e.g. 'Remove all silence', 'Split clip at 00:05.000', 'Trim start by 2s')..."
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
-          disabled={isSubmitting || isApproving}
-          data-testid="agent-prompt-input"
-        />
-        <button
-          type="submit"
-          className="btn-generate"
-          disabled={!prompt.trim() || isSubmitting || isApproving}
-          data-testid="agent-generate-btn"
-        >
-          {isSubmitting ? (
-            <>
-              <span className="spinner" style={{ width: "12px", height: "12px", borderWidth: "2px", display: "inline-block" }}></span>
-              Planning...
-            </>
-          ) : (
-            <>✨ Generate Plan</>
-          )}
-        </button>
-      </form>
-
+      <div className="agent-thread" aria-live="polite">
+      {historyOpen && <div className="command-history"><h3>Recent commands</h3>
+        {historyError || (!history.length && "No recorded commands.")}
+        {history.map(request => <details key={request.id}><summary>{request.prompt}</summary>
+          <p>{request.status.replaceAll("_", " ")} · {new Date(request.createdAt).toLocaleString()}</p>
+          {request.result?.summary || request.error || request.editingPlan?.summary}
+        </details>)}</div>}
+      {!activeRequest && <div className="agent-welcome"><div className="agent-emblem" aria-hidden="true">✦</div>
+        <h3>Direct the edit.</h3>
+        <p>{timeline ? "Give the agent a change to make on this timeline." : "Import footage to start giving editing commands."}</p>
+        {timeline && <div className="prompt-options">{["Trim the first two seconds", "Split the first clip at five seconds"].map(example =>
+          <button type="button" key={example} onClick={() => setPrompt(example)}>{example}</button>)}</div>}
+      </div>}
+      {activeRequest && <p className="agent-command">{activeRequest.prompt}</p>}
+      {!!activeRequest?.events?.length && <details className="agent-activity"><summary>Agent activity</summary>
+        <ol>{activeRequest.events.map(event => <li key={event.id}>{event.message}</li>)}</ol></details>}
       {/* Error Callout */}
       {errorMessage && (
         <div className="agent-status-banner agent-status-failed" data-testid="agent-error-banner">
@@ -333,7 +357,7 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: "0.6rem" }}>
             <span className="spinner" style={{ width: "14px", height: "14px", borderWidth: "2px", display: "inline-block" }}></span>
             <span>
-              Executing plan edits with CAS timeline revision protection...
+              Applying edits to the timeline…
             </span>
           </div>
         </div>
@@ -353,10 +377,15 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
       )}
 
       {/* Status: Completed Confirmation */}
+      {activeRequest?.status === "awaiting_approval" && !currentPlan && (
+        <div className="agent-status-banner">The agent needs a more specific edit.
+          <button className="btn btn-secondary" onClick={handleReject}>Discard request</button>
+        </div>
+      )}
       {activeRequest && activeRequest.status === "completed" && (
         <div className="agent-status-banner agent-status-completed" data-testid="agent-completed-banner">
           <div>
-            <strong>✓ Edits Applied:</strong> {activeRequest.result?.summary || "Editing plan successfully executed on timeline."}
+            <strong>{activeRequest.executionReceipt ? "Edits applied. " : "Agent finished. "}</strong>{activeRequest.result?.summary}
             {activeRequest.executionReceipt && (
               <span style={{ display: "block", fontSize: "0.75rem", color: "#a7f3d0", marginTop: "0.25rem" }}>
                 Committed Revision: {activeRequest.executionReceipt.committedTimelineRevision} • Execution ID: {activeRequest.executionReceipt.executionId.slice(0, 8)}
@@ -404,6 +433,19 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
           </button>
         </div>
       )}
+      </div>
+      <form onSubmit={handleCreateRequest} className="agent-composer">
+        <div className="composer-title"><label htmlFor="agent-command">Command</label>
+          <button type="button" aria-expanded={historyOpen} onClick={() => setHistoryOpen(value => !value)}>History</button></div>
+        <textarea id="agent-command" rows={3} className="agent-prompt-input" placeholder="Describe your edit…"
+          value={prompt} onChange={event => setPrompt(event.target.value)} disabled={!timeline || busy}
+          onKeyDown={event => { if ((event.ctrlKey || event.metaKey) && event.key === "Enter") event.currentTarget.form?.requestSubmit(); }} data-testid="agent-prompt-input" />
+        <div className="composer-actions"><select aria-label="Command execution mode" value={autoApply ? "auto" : "review"}
+          onChange={event => setAutoApply(event.target.value === "auto")} disabled={busy || !timeline}>
+          <option value="review">Review first</option><option value="auto">Auto-apply</option></select>
+          <button type="submit" className="btn-generate" disabled={!timeline || !prompt.trim() || busy} data-testid="agent-generate-btn">{isSubmitting ? "Sending…" : "Send"}</button></div>
+        {autoApply && <small>The next command can apply edits automatically. Undo restores the previous cut.</small>}
+      </form>
     </div>
   );
 };

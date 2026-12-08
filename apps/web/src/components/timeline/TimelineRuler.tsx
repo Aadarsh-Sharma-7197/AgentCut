@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState, useRef, useLayoutEffect } from "react";
 import { getRulerTicks, pixelsToTime } from "../../utils/timelineCalculations";
 
 interface TimelineRulerProps {
@@ -17,7 +17,23 @@ export const TimelineRuler: React.FC<TimelineRulerProps> = ({
   onDeselect
 }) => {
   const totalSeconds = Math.max(30, timelineDuration + 10);
-  const ticks = useMemo(() => getRulerTicks(totalSeconds, pps), [totalSeconds, pps]);
+  const row = useRef<HTMLDivElement>(null);
+  const [range,setRange] = useState([0,2000]);
+  useLayoutEffect(() => {
+    const scroller = row.current?.closest(".timeline-scroll-container");
+    if (!scroller) return;
+    const update = () => {
+      const left = Math.max(0, Math.floor(scroller.scrollLeft/512)*512-512);
+      const right = left + scroller.clientWidth + 1536;
+      setRange(old => old[0]===left && old[1]===right ? old : [left,right]);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(scroller);
+    scroller.addEventListener("scroll",update,{passive:true});
+    return () => {observer.disconnect();scroller.removeEventListener("scroll",update);};
+  }, []);
+  const ticks = useMemo(() => getRulerTicks(totalSeconds, pps, range[0]/pps, range[1]/pps), [totalSeconds, pps,range]);
 
   const handleRulerClick = (e: React.MouseEvent<HTMLDivElement>) => {
     onDeselect?.();
@@ -28,7 +44,7 @@ export const TimelineRuler: React.FC<TimelineRulerProps> = ({
   };
 
   return (
-    <div className="timeline-ruler-row">
+    <div ref={row} className="timeline-ruler-row">
       <div className="ruler-corner-header">
         <span>Tracks / Time</span>
       </div>

@@ -17,7 +17,7 @@ export async function createProjectHandler(req: Request, res: Response): Promise
   }
 
   try {
-    const project = await projectService.createProject(trimmed);
+    const project = await projectService.createProject(trimmed, res.locals.user.id);
     res.status(201).json({ data: project });
   } catch (err) {
     console.error("[ProjectController] createProject error:", err);
@@ -27,11 +27,27 @@ export async function createProjectHandler(req: Request, res: Response): Promise
 
 export async function getAllProjectsHandler(_req: Request, res: Response): Promise<void> {
   try {
-    const projects = await projectService.getAllProjects();
+    const projects = await projectService.getAllProjects(res.locals.user.id);
     res.status(200).json({ data: projects });
   } catch (err) {
     console.error("[ProjectController] getAllProjects error:", err);
     res.status(500).json({ error: "Failed to fetch projects." });
+  }
+}
+
+export async function renameProjectHandler(req: Request, res: Response): Promise<void> {
+  const { id } = req.params;
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  if (typeof id !== "string" || !ObjectId.isValid(id) || !name || name.length > 100) {
+    res.status(400).json({ error: "A valid project and a name of 1–100 characters are required." });
+    return;
+  }
+  try {
+    const project = await projectService.renameProject(id, name);
+    if (!project) { res.status(404).json({ error: "Project not found." }); return; }
+    res.json({ data: project });
+  } catch {
+    res.status(500).json({ error: "Could not rename the project." });
   }
 }
 

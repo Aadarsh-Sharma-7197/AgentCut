@@ -82,7 +82,7 @@ export interface RulerTick {
  * Computes ruler tick marks (both major with timestamps and minor ticks)
  * adapting dynamically to the current pixels-per-second scale.
  */
-export function getRulerTicks(totalSeconds: number, pps: number): RulerTick[] {
+export function getRulerTicks(totalSeconds: number, pps: number, startSeconds = 0, endSeconds = Infinity): RulerTick[] {
   const duration = Math.max(30, totalSeconds);
 
   // Determine major interval in seconds so major ticks are spaced ~60px to 140px apart
@@ -101,10 +101,10 @@ export function getRulerTicks(totalSeconds: number, pps: number): RulerTick[] {
   const minorInterval = majorInterval / minorDivisions;
 
   const ticks: RulerTick[] = [];
-  const maxTime = duration;
+  const maxTime = Math.min(duration,endSeconds);
 
   // Add ticks up to maxTime
-  for (let t = 0; t <= maxTime; t += minorInterval) {
+  for (let t = Math.max(0,Math.floor(startSeconds/minorInterval))*minorInterval; t <= maxTime; t += minorInterval) {
     // Floating point precision rounding
     const roundedTime = Math.round(t * 1000) / 1000;
     const isMajor = Math.abs(roundedTime % majorInterval) < 0.001 || Math.abs((roundedTime % majorInterval) - majorInterval) < 0.001;

@@ -18,11 +18,25 @@ export interface CreateTimelineParams {
 }
 
 export interface CreateTrackInput {
+  role?: "broll";
   id?: string;
   name: string;
   type: TrackType;
   index?: number;
   enabled?: boolean;
+}
+
+/** Place a silent picture layer without splitting or moving the underlying edit. */
+export function addBrollOverlay(timeline: Timeline, input: Omit<CreateClipInput, "trackId">, options?: ValidateTimelineOptions): Timeline {
+  const track = timeline.tracks.find(t => t.type === "video" && t.role === "broll");
+  if (track && !track.enabled) throw new Error("Enable the B-roll track before adding another cutaway.");
+  const base = track ? timeline : addTrack(timeline, {type: "video", role: "broll", name: "B-roll", index: 0});
+  const target = track ?? base.tracks[0];
+  const end = input.timelineStart + input.sourceEnd - input.sourceStart;
+  if (target.clips.some(c => c.timelineStart < end && input.timelineStart < c.timelineStart + c.sourceEnd - c.sourceStart)) {
+    throw new Error("This range already contains B-roll. Trim or move the existing cutaway first.");
+  }
+  return addClip(base, {...input, trackId: target.id}, options);
 }
 
 export interface CreateClipInput {
@@ -99,6 +113,7 @@ export function addTrack(
     id: trackId,
     name: trimmedName,
     type: input.type,
+    ...(input.role && {role: input.role}),
     index,
     enabled: input.enabled ?? true,
     clips: []

@@ -39,6 +39,10 @@ export function createRenderPlanFromTimeline(
 
   const output: RenderOutputConfig = {
     ...DEFAULT_RENDER_OUTPUT_CONFIG,
+    monochrome: timeline.settings.monochrome === true,
+    dipToBlack: timeline.settings.dipToBlack === true,
+    slowPushIn: timeline.settings.slowPushIn === true,
+    floatingCaptions: timeline.settings.floatingCaptions === true,
     ...(options?.outputConfig || {})
   };
 
@@ -92,6 +96,7 @@ export function createRenderPlanFromTimeline(
     }
 
     renderTracks.push({
+      ...(track.role && {role: track.role}),
       trackId: track.id,
       name: track.name,
       type: track.type,
@@ -104,6 +109,7 @@ export function createRenderPlanFromTimeline(
   return {
     projectId: timeline.projectId,
     timelineId: timeline.id,
+    captionEdits: timeline.settings.captionEdits,
     settings: {
       width,
       height,

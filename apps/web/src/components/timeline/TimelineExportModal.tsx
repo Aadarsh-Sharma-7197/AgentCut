@@ -27,6 +27,15 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
   const [plan, setPlan] = useState<RenderPlan | null>(null);
   const [currentJob, setCurrentJob] = useState<RenderJob | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [includeCaptions, setIncludeCaptions] = useState(false);
+  const [dipToBlack, setDipToBlack] = useState(false);
+  const [slowPushIn, setSlowPushIn] = useState(false);
+  useEffect(() => {
+    if (isOpen) {
+      setDipToBlack(!!timeline?.settings.dipToBlack);
+      setSlowPushIn(!!timeline?.settings.slowPushIn);
+    }
+  }, [isOpen,timeline?.settings.dipToBlack,timeline?.settings.slowPushIn]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
@@ -100,7 +109,7 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
     setErrorMessage(null);
 
     try {
-      const job = await createRenderJobApi(projectId);
+      const job = await createRenderJobApi(projectId, { outputConfig: { includeCaptions, dipToBlack, slowPushIn } });
       setCurrentJob(job);
       startPollingJob(job.id);
     } catch (err) {
@@ -317,6 +326,12 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
           )}
 
           {/* Validating Spinner */}
+          {!currentJob && <fieldset className="export-finishing"><legend>Finishing</legend>
+            {timeline?.settings.floatingCaptions && <p>Floating captions will be burned into the picture from transcribed dialogue.</p>}
+            <label><input type="checkbox" checked={includeCaptions} onChange={e => setIncludeCaptions(e.target.checked)} /> Include selectable captions from transcribed dialogue</label>
+            <label><input type="checkbox" checked={dipToBlack} onChange={e => setDipToBlack(e.target.checked)} /> Dip to black between video clips</label>
+            <label><input type="checkbox" checked={slowPushIn} onChange={e => setSlowPushIn(e.target.checked)} /> Slow push-in on each shot</label>
+          </fieldset>}
           {!currentJob && isValidating && (
             <div className="export-loading-state">
               <span className="spinner" style={{ width: "24px", height: "24px", borderWidth: "3px" }} />

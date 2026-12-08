@@ -1,6 +1,7 @@
 import React from "react";
 import type { Project } from "@agentcut/shared";
 import { ProjectCard } from "./ProjectCard";
+import { FilmRibbon } from "./FilmRibbon";
 
 interface DashboardProps {
   projects: Project[];
@@ -9,6 +10,7 @@ interface DashboardProps {
   onRetry: () => void;
   onNewProject: () => void;
   onOpenProject: (id: string) => void;
+  onRename: (id: string, name: string) => Promise<void>;
   onDeleteProject: (project: Project) => void;
 }
 
@@ -19,27 +21,25 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onRetry,
   onNewProject,
   onOpenProject,
+  onRename,
   onDeleteProject
 }) => {
   return (
     <div>
-      <div className="action-bar">
+      <div className="studio-intro">
         <div>
-          <h2 className="section-title">Projects</h2>
-          <p className="section-subtitle">
-            Manage your video projects and editing sessions
-          </p>
-        </div>
+          <h1 className="section-title">Your projects</h1>
         <button className="btn btn-primary" onClick={onNewProject}>
-          + New Project
+          + New project
         </button>
+        </div>
+        <div className="studio-ribbon" aria-hidden="true"><FilmRibbon /></div>
       </div>
 
       {error && (
         <div className="error-banner">
           <div className="error-content">
-            <span>⚠️</span>
-            <span>{error}</span>
+            <span role="alert" title={error}>Your projects couldn’t load. Check your connection and try again.</span>
           </div>
           <button className="btn btn-secondary" onClick={onRetry}>
             Retry
@@ -54,14 +54,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       ) : projects.length === 0 && !error ? (
         <div className="empty-state">
-          <div className="empty-icon">📁</div>
           <h3 className="empty-title">No projects yet</h3>
           <p className="empty-desc">
-            Create your first project to start organizing footage and editing with the agent.
+            Create a project to import footage and start your first edit.
           </p>
-          <button className="btn btn-primary" onClick={onNewProject}>
-            Create Project
-          </button>
         </div>
       ) : (
         <div className="project-grid">
@@ -70,6 +66,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               key={project.id}
               project={project}
               onOpen={onOpenProject}
+              onRename={onRename}
               onDelete={onDeleteProject}
             />
           ))}

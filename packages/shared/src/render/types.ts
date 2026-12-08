@@ -11,6 +11,11 @@ export interface RenderOutputConfig {
   /** Optional target bitrate or quality preset */
   preset?: "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" | "medium";
   crf?: number; // Constant Rate Factor (e.g. 23)
+  monochrome?: boolean;
+  floatingCaptions?: boolean;
+  includeCaptions?: boolean;
+  dipToBlack?: boolean;
+  slowPushIn?: boolean;
 }
 
 /**
@@ -33,6 +38,7 @@ export interface RenderClip {
  * Represents a track within the render plan, preserving ordering and type.
  */
 export interface RenderTrack {
+  role?: "broll";
   trackId: string;
   name: string;
   type: TrackType;
@@ -48,6 +54,7 @@ export interface RenderTrack {
 export interface RenderPlan {
   projectId: string;
   timelineId: string;
+  captionEdits?: import("../timeline/types.js").CaptionEdit[];
   settings: {
     width: number;
     height: number;

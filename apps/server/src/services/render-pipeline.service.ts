@@ -1,6 +1,10 @@
 import { spawn, type ChildProcess } from "child_process";
 import fs from "fs";
-import { type RenderJob } from "@agentcut/shared";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { type RenderJob, type TranscriptData } from "@agentcut/shared";
+import { buildCaptionSrt, buildFloatingCaptions } from "./render-captions.js";
+import { getTranscriptionWithTranscript } from "./transcription.service.js";
 import { type ServerResolvedRenderPlan, type ServerRenderClip } from "./render-plan.service.js";
 import { getFFmpegPath, checkFFmpegAvailable, validateFFmpegSafety } from "../utils/ffmpeg.js";
 import { inspectVideo, type FFprobeMetadata } from "../utils/ffprobe.js";
@@ -32,7 +36,9 @@ export function isJobActive(jobId: string): boolean {
  */
 export function buildFFmpegRenderArgs(
   plan: ServerResolvedRenderPlan,
-  tmpOutputPath: string
+  tmpOutputPath: string,
+  captions = false,
+  animationFile?: string
 ): string[] {
   const allClips = [...plan.videoClips, ...plan.audioClips];
   const uniqueFilePaths = Array.from(new Set(allClips.map((c) => c.resolvedFilePath)));
@@ -47,7 +53,9 @@ export function buildFFmpegRenderArgs(
   const filterChains: string[] = [];
 
   // 1. Build video filter chains & gaps
-  const sortedVideoClips = [...plan.videoClips].sort((a, b) => a.timelineStart - b.timelineStart);
+  const overlayTracks = new Set(plan.tracks.filter(t => t.role === "broll").map(t => t.trackId));
+  const overlays = plan.videoClips.filter(c => overlayTracks.has(c.trackId));
+  const sortedVideoClips = plan.videoClips.filter(c => !overlayTracks.has(c.trackId)).sort((a, b) => a.timelineStart - b.timelineStart);
   let vCurrentTime = 0;
   const vLabels: string[] = [];
   const { width, height, frameRate } = plan.settings;
@@ -68,10 +76,18 @@ export function buildFFmpegRenderArgs(
     // Video clip trim and geometry conformance
     const inputIdx = fileIndexMap.get(clip.resolvedFilePath)!;
     const clipLabel = `[vclip_${vLabels.length}]`;
+    const pushIn = plan.output.slowPushIn === true
+      ? `,zoompan=z='1+0.06*min(1,on/${Math.max(1, Math.round(clip.duration * frameRate) - 1)})':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=${width}x${height}:fps=${frameRate}`
+      : "";
+    const fadeLength = Math.min(0.18, clip.duration / 2);
+    const fades = plan.output.dipToBlack === true && sortedVideoClips.length > 1
+      ? (i > 0 ? `,fade=t=in:st=0:d=${fadeLength.toFixed(4)}` : "") +
+        (i < sortedVideoClips.length - 1 ? `,fade=t=out:st=${(clip.duration - fadeLength).toFixed(4)}:d=${fadeLength.toFixed(4)}` : "")
+      : "";
     filterChains.push(
       `[${inputIdx}:v]trim=start=${clip.sourceStart.toFixed(4)}:end=${clip.sourceEnd.toFixed(4)},` +
       `setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
-      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${frameRate}${clipLabel}`
+      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${frameRate}${pushIn}${fades}${plan.output.monochrome ? ",hue=s=0" : ""}${clipLabel}`
     );
     vLabels.push(clipLabel);
     vCurrentTime = clip.timelineEnd;
@@ -176,17 +192,34 @@ export function buildFFmpegRenderArgs(
     }
   }
 
+  let picture = "[outv]";
+  for (const [i, clip] of overlays.entries()) {
+    const input = fileIndexMap.get(clip.resolvedFilePath)!;
+    filterChains.push(
+      `[${input}:v]trim=start=${clip.sourceStart}:end=${clip.sourceEnd},setpts=PTS-STARTPTS,` +
+      `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,` +
+      `setsar=1,fps=${frameRate}${plan.output.monochrome ? ",hue=s=0" : ""},setpts=PTS+${clip.timelineStart}/TB[cutaway${i}]`
+    );
+    filterChains.push(`${picture}[cutaway${i}]overlay=eof_action=pass:repeatlast=0:enable='gte(t,${clip.timelineStart})*lt(t,${clip.timelineEnd})'[layer${i}]`);
+    picture = `[layer${i}]`;
+  }
+  if (animationFile) {
+    if (!/^[a-f0-9-]+\.ass$/.test(animationFile)) throw new Error("Invalid caption filename.");
+    filterChains.push(`${picture}ass=${animationFile}[captioned]`);
+  }
   const filterComplex = filterChains.join(";");
 
   return [
     "-y",
     ...inputArgs,
+    ...(captions ? ["-f", "srt", "-i", "pipe:0"] : []),
     "-filter_complex",
     filterComplex,
     "-map",
-    "[outv]",
+    animationFile ? "[captioned]" : picture,
     "-map",
     "[outa]",
+    ...(captions ? ["-map", `${uniqueFilePaths.length}:s:0`, "-c:s", "mov_text", "-disposition:s:0", "default"] : []),
     "-c:v",
     "libx264",
     "-pix_fmt",
@@ -424,8 +457,24 @@ export async function executeRenderJob(jobId: string): Promise<RenderJob | null>
 
   // Build and validate safe arguments
   let args: string[];
+  let subtitles = "";
+  let animation = "";
+  const animationFile = randomUUID() + ".ass";
+  const renderDir = path.dirname(tmpFilePath);
   try {
-    args = buildFFmpegRenderArgs(validation.resolvedPlan, tmpFilePath);
+    if (plan.output.includeCaptions === true || plan.output.floatingCaptions === true) {
+      const clips = plan.audioClips.length ? plan.audioClips : validation.resolvedPlan.videoClips.filter(clip => clip.hasAudio && !plan.tracks.some(t => t.trackId === clip.trackId && t.role === "broll"));
+      const transcripts = new Map<string, TranscriptData>();
+      for (const id of new Set(clips.map(clip => clip.assetId))) {
+        const result = await getTranscriptionWithTranscript(projectId, id);
+        if (!result?.transcript) throw new Error("Transcribe each dialogue source in Media bin before exporting captions.");
+        transcripts.set(id, result.transcript);
+      }
+      if (plan.output.includeCaptions) subtitles = buildCaptionSrt(clips, transcripts, plan.captionEdits);
+      if (plan.output.floatingCaptions) animation = buildFloatingCaptions(clips, transcripts, plan.settings.width, plan.settings.height, plan.captionEdits);
+      if (!subtitles && !animation) throw new Error("No transcribed speech falls within the exported clips.");
+    }
+    args = buildFFmpegRenderArgs(validation.resolvedPlan, tmpFilePath, !!subtitles, animation ? animationFile : undefined);
     validateFFmpegSafety(args);
   } catch (argErr) {
     activeJobs.delete(jobId);
@@ -447,8 +496,14 @@ export async function executeRenderJob(jobId: string): Promise<RenderJob | null>
     let proc: ChildProcess;
 
     try {
-      proc = spawn(ffmpegBinary, args, { shell: false });
+      if (animation) fs.writeFileSync(path.join(renderDir,animationFile),animation,{flag:"wx"});
+      proc = spawn(ffmpegBinary, args, { shell: false, cwd:renderDir });
       active.process = proc;
+      if (subtitles) {
+        // FFmpeg may exit or be canceled before consuming the complete subtitle stream.
+        proc.stdin?.on("error", () => {});
+        proc.stdin?.end(subtitles, "utf8");
+      }
     } catch (spawnErr) {
       activeJobs.delete(jobId);
       if (fs.existsSync(tmpFilePath)) {
@@ -574,5 +629,7 @@ export async function executeRenderJob(jobId: string): Promise<RenderJob | null>
       });
       resolve(updated);
     });
+  }).finally(async () => {
+    if (animation) await fs.promises.rm(path.join(renderDir,animationFile), {force:true});
   });
 }

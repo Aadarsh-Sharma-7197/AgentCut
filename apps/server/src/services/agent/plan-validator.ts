@@ -18,7 +18,8 @@ import { getTimelineByProject } from "../timeline.service.js";
 export function validateEditingPlan(
   raw: unknown,
   expectedProjectId?: string,
-  expectedRequestId?: string
+  expectedRequestId?: string,
+  playhead?: number
 ): AgentEditingPlan {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new AgentValidationError("Editing plan must be a non-empty object.");
@@ -118,7 +119,10 @@ export function validateEditingPlan(
 
       const sourceStart = validateTimestamp(tr.sourceStart, "timeRange.sourceStart");
       const sourceEnd = validateTimestamp(tr.sourceEnd, "timeRange.sourceEnd");
-      const timelineStart = validateTimestamp(tr.timelineStart, "timeRange.timelineStart");
+      if (tr.anchor === "playhead" && (type !== "add_broll_overlay" || playhead === undefined)) {
+        throw new AgentValidationError("This operation needs a captured B-roll placement.");
+      }
+      const timelineStart = tr.anchor === "playhead" ? playhead : validateTimestamp(tr.timelineStart, "timeRange.timelineStart");
       const timelineEnd = validateTimestamp(tr.timelineEnd, "timeRange.timelineEnd");
 
       if (sourceStart !== undefined && sourceEnd !== undefined && sourceEnd <= sourceStart) {
@@ -141,6 +145,10 @@ export function validateEditingPlan(
         : {};
 
     // Operation-specific required field validations
+    if (type === "add_broll_overlay" && (!assetId || timeRange?.sourceStart === undefined ||
+        timeRange.sourceEnd === undefined || timeRange.timelineStart === undefined)) {
+      throw new AgentValidationError("A B-roll overlay requires assetId, sourceStart, sourceEnd and timelineStart.");
+    }
     if (type === "remove_silence") {
       const effectiveAssetId = assetId || (typeof params.assetId === "string" ? params.assetId.trim() : undefined);
       if (!effectiveAssetId) {

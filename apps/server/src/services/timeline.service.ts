@@ -12,6 +12,7 @@ function getCollection(): Collection<TimelineDocument> {
 export async function initTimelineIndexes(): Promise<void> {
   try {
     const col = getCollection();
+    await getDB().collection("timeline_versions").createIndex({projectId:1,revision:-1},{unique:true});
     // Enforce exactly one timeline per project
     await col.createIndex({ projectId: 1 }, { unique: true });
   } catch (err) {
@@ -204,6 +205,7 @@ export async function saveTimeline(
  * It NEVER deletes physical media files or directories on the filesystem.
  */
 export async function deleteTimelineByProject(projectId: string): Promise<number> {
+  await getDB().collection("timeline_versions").deleteMany({projectId});
   const collection = getCollection();
   const result = await collection.deleteMany({ projectId });
   return result.deletedCount;

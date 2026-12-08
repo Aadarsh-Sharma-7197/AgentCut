@@ -9,6 +9,7 @@ interface TimelineTrackProps {
   timelineWidth: number;
   assetNames: Record<string, string>;
   selectedClipId: string | null;
+  visiblePixels: readonly [number, number];
   draggedClipId: string | null;
   draggedTimelineStart?: number;
   trimClipId?: string | null;
@@ -33,7 +34,7 @@ export const TimelineTrack: React.FC<TimelineTrackProps> = ({
   timelineWidth,
   assetNames,
   selectedClipId,
-  draggedClipId,
+  visiblePixels, draggedClipId,
   draggedTimelineStart,
   trimClipId,
   trimPreviewClip,
@@ -97,13 +98,13 @@ export const TimelineTrack: React.FC<TimelineTrackProps> = ({
   const getTrackIcon = (type: string) => {
     switch (type) {
       case "video":
-        return "🎥";
+        return "V";
       case "audio":
-        return "🔊";
+        return "A";
       case "caption":
-        return "💬";
+        return "T";
       default:
-        return "🎞️";
+        return "–";
     }
   };
 
@@ -184,7 +185,7 @@ export const TimelineTrack: React.FC<TimelineTrackProps> = ({
               title="Rename track"
               onClick={handleStartRename}
             >
-              ✏️
+              ✎
             </button>
             <button
               type="button"
@@ -230,7 +231,7 @@ export const TimelineTrack: React.FC<TimelineTrackProps> = ({
                 }
               }}
             >
-              🗑️
+              ×
             </button>
           </div>
         </div>
@@ -246,7 +247,8 @@ export const TimelineTrack: React.FC<TimelineTrackProps> = ({
         {track.clips.length === 0 ? (
           <div className="timeline-track-lane-empty">Empty track</div>
         ) : (
-          track.clips.map((clip) => {
+          track.clips.filter(clip => clip.id === draggedClipId || clip.id === trimClipId ||
+            (clip.timelineStart * pps <= visiblePixels[1] && (clip.timelineStart + clip.sourceEnd - clip.sourceStart) * pps >= visiblePixels[0])).map((clip) => {
             const isDragging = draggedClipId === clip.id;
             const isTrimming = trimClipId === clip.id;
             return (

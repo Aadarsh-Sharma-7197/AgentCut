@@ -12,6 +12,7 @@ import {
   type ExecutionReceipt,
   type Timeline,
   executeEditingPlan,
+  findActiveVideoClipAtTime,
   AGENT_SAFETY_LIMITS,
   isValidAgentStatusTransition
 } from "@agentcut/shared";
@@ -36,6 +37,7 @@ import { AgentToolRegistry } from "./agent-tools.js";
 import { createReadOnlyToolRegistry } from "./tools/index.js";
 import {
   DefaultAgentExecutionContext,
+  type EditorSnapshot,
   type AgentPlanProvider
 } from "./agent-context.js";
 import { AgentRuntimeOrchestrator } from "./agent-orchestrator.js";
@@ -51,6 +53,7 @@ import {
   TimelineConcurrencyError,
   TimelineNotFoundError
 } from "../timeline.service.js";
+import { getMediaIntelligenceManifest } from "../media-intelligence.service.js";
 import { getMediaAssetsByProject } from "../media.service.js";
 import { computePlanHash } from "./plan-hash.js";
 import { getDB } from "../../config/db.js";
@@ -204,11 +207,43 @@ export async function createAgentRequest(
     data: { promptLength: trimmedPrompt.length }
   };
 
+  let editor: EditorSnapshot | undefined;
+  if (dto.selection !== undefined) {
+    const sel = dto.selection;
+    if (!sel || !Number.isFinite(sel.playhead) || sel.playhead < 0 || !Number.isSafeInteger(sel.revision) ||
+        sel.revision < 1 || !Array.isArray(sel.visibleSourceIds) || sel.visibleSourceIds.length > 32 ||
+        !sel.visibleSourceIds.every(id => typeof id === "string")) {
+      throw new AgentValidationError("The editor selection is invalid. Select the source again.");
+    }
+    const [timeline, assets] = await Promise.all([getTimelineByProject(projectId), getMediaAssetsByProject(projectId)]);
+    if (!timeline || (timeline.revision ?? 1) !== sel.revision) {
+      throw new AgentValidationError("The timeline changed. Wait for the edit to save, then send the command again.");
+    }
+    const sources = new Map(assets.map(asset => [asset.id, {id:asset.id, name:asset.originalName.slice(0,200), duration:asset.duration}]));
+    const shot = findActiveVideoClipAtTime({...timeline, tracks:timeline.tracks.filter(t => t.role !== "broll")}, sel.playhead);
+    editor = {
+      playhead:sel.playhead, revision:sel.revision, selectedSource:sources.get(sel.sourceId ?? "") ?? null,
+      selectedClipId:timeline.tracks.some(t => t.clips.some(c => c.id === sel.clipId)) ? sel.clipId! : null,
+      underlyingShot:shot ? {id:shot.clip.id, assetId:shot.clip.assetId, end:shot.clipTimelineEnd} : null,
+      mediaBin:sel.visibleSourceIds.flatMap(id => sources.get(id) ?? [])
+    };
+    if (editor.selectedSource) {
+      const analysis = await getMediaIntelligenceManifest(projectId, editor.selectedSource.id);
+      if (analysis) editor.analysis = Object.fromEntries(Object.entries(analysis.modalities).map(([key, item]) => [key,item.status]));
+    }
+    if (typeof dto.replyTo === "string") {
+      const previous = await getAgentRequestsCollection().findOne({projectId, requestId:dto.replyTo, status:"completed"});
+      if (previous?.result?.summary && !previous.executionReceipt) {
+        editor.clarification = {instruction:previous.editor?.clarification?.instruction ?? previous.prompt, question:previous.result.summary.slice(0,1000)};
+      }
+    }
+  }
   const document: AgentRequestDocument = {
     _id: new ObjectId(),
     requestId,
     projectId,
     prompt: trimmedPrompt,
+    ...(editor && {editor}),
     status: "queued",
     iterations: 0,
     toolCallsCount: 0,
@@ -642,6 +677,7 @@ export async function executeAgentRequest(
     requestId,
     projectId,
     prompt: doc.prompt,
+    editor: doc.editor,
     limits: doc.limits,
     signal: controller.signal,
     existingEvents: doc.events,
@@ -664,7 +700,7 @@ export async function executeAgentRequest(
     let boundPlan: AgentEditingPlan | undefined = undefined;
     if (effectivePlan) {
       const liveTimeline = await getTimelineByProject(projectId);
-      const targetTimelineRevision = liveTimeline?.revision ?? 1;
+      const targetTimelineRevision = doc.editor?.revision ?? liveTimeline?.revision ?? 1;
       const basePlan: AgentEditingPlan = {
         ...effectivePlan,
         targetTimelineRevision,

@@ -1,0 +1,43 @@
+.ac-features { border-top: 1px solid var(--ac-edge); padding: clamp(3.5rem, 8vw, 8rem) 0; scroll-margin-top: 5rem; }
+.ac-features h2 { margin: 0 0 clamp(2.5rem, 6vw, 6rem); color: var(--ac-ink); font-size: clamp(3rem, 6.4vw, 7rem); font-weight: 520; letter-spacing: -.07em; line-height: .97; }
+.ac-features h2 em { font-family: Georgia, serif; color: var(--ac-accent); font-weight: 400; }
+.ac-feature-layout { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); gap: clamp(2rem, 7vw, 8rem); }
+.ac-feature-screen { position: sticky; top: max(6rem, calc(50vh - 13rem)); align-self: start; }
+.ac-feature-monitor { color: var(--ac-ink); background: #161b17; border: 1px solid #414c40; border-radius: .9rem; padding: clamp(.8rem, 1.8vw, 1.5rem); box-shadow: inset 0 1px #e4efd511, 0 1.6rem 4rem -3rem #000; }
+.ac-monitor-bar, .ac-monitor-tracks small, .ac-monitor-detail small, .ac-feature-chapters article > span { font-family: ui-monospace, Consolas, monospace; font-size: .69rem; letter-spacing: .09em; text-transform: uppercase; }
+.ac-monitor-bar { display: flex; justify-content: space-between; padding: 0 .15rem .8rem; color: #c4cebf; }
+.ac-monitor-bar span:last-child::before { content: ""; display: inline-block; width: .45rem; height: .45rem; background: #ceefac; border-radius: 50%; margin-right: .45rem; }
+.ac-monitor-picture { position: relative; isolation: isolate; overflow: hidden; border-radius: .35rem; aspect-ratio: 2.05; background: radial-gradient(ellipse at 50% 20%, #354334, #101710 72%); }
+.ac-monitor-picture canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.ac-monitor-detail { position: absolute; inset: auto .8rem .9rem; text-align: center; animation: ac-monitor-arrive .4s ease-out both; }
+.ac-monitor-detail small { display: block; margin-bottom: .38rem; color: #d9e7d2; }
+.ac-monitor-detail strong { display: inline-block; border-radius: .2rem; background: #111911e8; padding: .18rem .55rem; font-size: clamp(1.1rem, 2.5vw, 2.1rem); font-weight: 560; line-height: 1.15; letter-spacing: -.045em; }
+.ac-monitor-tracks { position: relative; display: grid; gap: .4rem; padding-top: .9rem; }
+.ac-monitor-tracks > div { display: grid; grid-template-columns: 4.3rem 1fr; align-items: center; }
+.ac-monitor-tracks small { color: #a5b1a2; font-size: .63rem; }
+.ac-monitor-clips, .ac-monitor-captions { display: flex; gap: 3px; height: .95rem; }
+.ac-monitor-clips b, .ac-monitor-captions b { flex: 1; border-radius: 2px; background: #849976; transition: flex .45s ease, opacity .45s ease; }
+.ac-monitor-clips b:nth-child(2) { flex: 1.7; background: #bfdaa9; }
+.ac-monitor-tracks[data-stage="0"] .ac-monitor-clips b:first-child { flex: 2.3; }
+.ac-monitor-tracks[data-stage="1"] .ac-monitor-clips b:first-child { flex: .3; }
+.ac-monitor-sound { display: block; height: .95rem; background: repeating-linear-gradient(90deg, #739992 0 2px, transparent 2px 4px); clip-path: polygon(0 47%,7% 26%,14% 47%,23% 5%,32% 40%,40% 20%,48% 45%,56% 2%,68% 43%,78% 19%,90% 39%,100% 26%,100% 70%,91% 58%,79% 88%,68% 57%,56% 98%,49% 64%,41% 79%,32% 60%,24% 94%,13% 59%,7% 77%,0 54%); }
+.ac-monitor-captions { height: .7rem; }
+.ac-monitor-captions b { background: #ddc49f; opacity: .12; }
+.ac-monitor-tracks[data-stage="2"] .ac-monitor-captions b { opacity: 1; }
+.ac-feature-chapters article { border-top: 1px solid var(--ac-edge); padding: clamp(1.8rem, 4vw, 4rem) 0; }
+.ac-feature-chapters article > span { color: #b8c6b3; }
+.ac-feature-chapters article[data-active="true"] > span { color: var(--ac-accent); }
+.ac-feature-chapters h3 { max-width: 16ch; font-size: clamp(1.85rem, 3.2vw, 3.4rem); color: var(--ac-ink); letter-spacing: -.06em; line-height: 1.05; font-weight: 500; margin: .85rem 0; }
+.ac-feature-chapters p { color: var(--ac-muted); line-height: 1.6; max-width: 37ch; }
+.ac-feature-mobile { display: none; }
+@keyframes ac-monitor-arrive { from { opacity: .4; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@media (max-width: 720px) {
+  .ac-feature-layout { display: block; }
+  .ac-feature-screen { display: none; }
+  .ac-feature-mobile { display: block; margin-top: 1.3rem; }
+  .ac-feature-chapters h3, .ac-feature-chapters p { max-width: 36rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ac-monitor-detail { animation: none; }
+  .ac-monitor-tracks b { transition: none; }
+}

@@ -59,15 +59,16 @@ export function computePlanHash(input: CanonicalPlanInput): string {
       index: idx,
       id: op.id,
       type: op.type,
-      trackId: op.trackId,
-      clipId: op.clipId,
-      assetId: op.assetId,
+      // BSON can return null for omitted optional fields. Both represent an absent target.
+      trackId: op.trackId ?? undefined,
+      clipId: op.clipId ?? undefined,
+      assetId: op.assetId ?? undefined,
       timeRange: op.timeRange
         ? {
-            sourceStart: op.timeRange.sourceStart,
-            sourceEnd: op.timeRange.sourceEnd,
-            timelineStart: op.timeRange.timelineStart,
-            timelineEnd: op.timeRange.timelineEnd
+            sourceStart: op.timeRange.sourceStart ?? undefined,
+            sourceEnd: op.timeRange.sourceEnd ?? undefined,
+            timelineStart: op.timeRange.timelineStart ?? undefined,
+            timelineEnd: op.timeRange.timelineEnd ?? undefined
           }
         : undefined,
       params: canonicalizeValue(op.params || {})

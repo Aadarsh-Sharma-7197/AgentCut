@@ -18,7 +18,19 @@ export interface AgentPlanProvider {
   generateStep(context: AgentExecutionContext): Promise<AgentStepDecision>;
 }
 
+export interface EditorSnapshot {
+  playhead: number;
+  revision: number;
+  selectedSource: {id: string; name: string; duration: number} | null;
+  selectedClipId: string | null;
+  analysis?: Record<string,string>;
+  underlyingShot: {id: string; assetId: string; end: number} | null;
+  mediaBin: {id: string; name: string; duration: number}[];
+  clarification?: {instruction: string; question: string};
+}
+
 export interface AgentExecutionContext {
+  readonly editor?: EditorSnapshot;
   readonly requestId: string;
   readonly projectId: string;
   readonly prompt: string;
@@ -41,6 +53,7 @@ export class DefaultAgentExecutionContext implements AgentExecutionContext {
   public readonly requestId: string;
   public readonly projectId: string;
   public readonly prompt: string;
+  public readonly editor?: EditorSnapshot;
   public currentIteration: number = 0;
   public toolCallCount: number = 0;
   public readonly limits: AgentRequestLimits;
@@ -53,6 +66,7 @@ export class DefaultAgentExecutionContext implements AgentExecutionContext {
     requestId: string;
     projectId: string;
     prompt: string;
+    editor?: EditorSnapshot;
     limits: AgentRequestLimits;
     signal: AbortSignal;
     existingEvents?: AgentEvent[];
@@ -64,6 +78,7 @@ export class DefaultAgentExecutionContext implements AgentExecutionContext {
     this.requestId = options.requestId;
     this.projectId = options.projectId;
     this.prompt = options.prompt;
+    this.editor = options.editor;
     this.limits = options.limits;
     this.signal = options.signal;
     this.events = options.existingEvents ? [...options.existingEvents] : [];

@@ -1,6 +1,19 @@
 export type TrackType = "video" | "audio" | "caption";
 
+export interface CaptionEdit {
+  assetId: string;
+  segmentId: number;
+  text?: string;
+  start?: number;
+  end?: number;
+}
+
 export interface TimelineSettings {
+  captionEdits?: CaptionEdit[];
+  monochrome?: boolean;
+  dipToBlack?: boolean;
+  slowPushIn?: boolean;
+  floatingCaptions?: boolean;
   frameRate: number; // Frames per second (e.g. 24, 25, 30, 60)
   width?: number;    // Canvas width in pixels (e.g. 1920)
   height?: number;   // Canvas height in pixels (e.g. 1080)
@@ -17,6 +30,7 @@ export interface Clip {
 }
 
 export interface Track {
+  role?: "broll";
   id: string;             // Stable unique track ID
   name: string;           // Track label (e.g. "Video 1", "Audio 1", "Captions")
   type: TrackType;        // "video" | "audio" | "caption"

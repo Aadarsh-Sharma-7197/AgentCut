@@ -57,8 +57,8 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   font-size: 1.15rem;
   font-weight: 700;
-  color: #38bdf8;
-  background-color: #0b1322;
+  color: var(--ac-accent);
+  background-color: var(--bg-primary);
   border: 1px solid var(--border-color);
   padding: 0.25rem 0.75rem;
   border-radius: var(--radius-sm);
@@ -156,7 +156,7 @@
 .timeline-ruler-row {
   display: flex;
   height: 34px;
-  background-color: #0f172a;
+  background-color: var(--bg-primary);
   border-bottom: 1px solid var(--border-color);
   position: relative;
 }
@@ -169,7 +169,7 @@
   position: sticky;
   left: 0;
   z-index: 25;
-  background-color: #0f172a;
+  background-color: var(--bg-primary);
   border-right: 1px solid var(--border-color);
   display: flex;
   align-items: center;
@@ -287,7 +287,7 @@
 /* Track Header Color Accents */
 .track-header-video .track-type-badge {
   background-color: rgba(99, 102, 241, 0.2);
-  color: #a5b4fc;
+  color: #cfdfc3;
   border: 1px solid rgba(99, 102, 241, 0.4);
 }
 
@@ -314,7 +314,7 @@
 .timeline-track-lane {
   position: relative;
   height: 64px;
-  background-color: #0b1120;
+  background-color: var(--bg-primary);
   background-image: linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
   background-size: 50px 100%;
   cursor: pointer;
@@ -406,18 +406,18 @@
 }
 
 .trim-handle:hover {
-  background-color: rgba(56, 189, 248, 0.35);
+  background-color: rgba(206, 239, 172, 0.35);
 }
 
 .trim-handle:hover .trim-handle-grip {
-  background-color: #38bdf8;
+  background-color: var(--ac-accent);
   height: 22px;
 }
 
 /* Trimming Clip Active State */
 .timeline-clip.timeline-clip-trimming {
-  outline: 2px dashed #38bdf8;
-  box-shadow: 0 0 14px rgba(56, 189, 248, 0.5);
+  outline: 2px dashed var(--ac-accent);
+  box-shadow: 0 0 14px rgba(206, 239, 172, 0.5);
   z-index: 22;
 }
 
@@ -431,9 +431,9 @@
 
 /* Selected Clip State */
 .timeline-clip.timeline-clip-selected {
-  outline: 2px solid #38bdf8;
-  border-color: #38bdf8 !important;
-  box-shadow: 0 0 0 2px #38bdf8, 0 0 16px rgba(56, 189, 248, 0.5);
+  outline: 2px solid var(--ac-accent);
+  border-color: var(--ac-accent) !important;
+  box-shadow: 0 0 0 2px var(--ac-accent), 0 0 16px rgba(206, 239, 172, 0.5);
   z-index: 15;
 }
 
@@ -442,7 +442,7 @@
   cursor: grabbing !important;
   opacity: 0.92;
   z-index: 25;
-  box-shadow: 0 8px 25px rgba(0, 0, 0, 0.7), 0 0 0 2px #38bdf8;
+  box-shadow: 0 8px 25px rgba(0, 0, 0, 0.7), 0 0 0 2px var(--ac-accent);
   transform: translateZ(0);
 }
 
@@ -456,8 +456,8 @@
 
 /* Track Lane Drop Targets */
 .timeline-track-lane.track-lane-drop-target {
-  background-color: rgba(56, 189, 248, 0.08) !important;
-  box-shadow: inset 0 0 0 2px rgba(56, 189, 248, 0.6) !important;
+  background-color: rgba(206, 239, 172, 0.08) !important;
+  box-shadow: inset 0 0 0 2px rgba(206, 239, 172, 0.6) !important;
 }
 
 .timeline-track-lane.track-lane-drop-incompatible {
@@ -471,7 +471,7 @@
   align-items: center;
   justify-content: space-between;
   padding: 0.4rem 1.25rem;
-  background-color: #0c1524;
+  background-color: var(--bg-secondary);
   border-bottom: 1px solid var(--border-color);
   font-size: 0.75rem;
   color: var(--text-secondary);
@@ -488,9 +488,9 @@
 }
 
 .selected-clip-tag {
-  background-color: rgba(56, 189, 248, 0.15);
-  color: #38bdf8;
-  border: 1px solid rgba(56, 189, 248, 0.3);
+  background-color: rgba(206, 239, 172, 0.15);
+  color: var(--ac-accent);
+  border: 1px solid rgba(206, 239, 172, 0.3);
   padding: 0.15rem 0.5rem;
   border-radius: 4px;
   font-weight: 700;
@@ -556,9 +556,9 @@
 }
 
 .split-btn:hover:not(:disabled) {
-  background-color: rgba(56, 189, 248, 0.15);
-  border-color: #38bdf8;
-  color: #38bdf8;
+  background-color: rgba(206, 239, 172, 0.15);
+  border-color: var(--ac-accent);
+  color: var(--ac-accent);
 }
 
 .split-btn:disabled {
@@ -568,6 +568,7 @@
 }
 
 .undo-btn,
+.duplicate-btn,
 .redo-btn {
   display: inline-flex;
   align-items: center;
@@ -584,13 +585,15 @@
 }
 
 .undo-btn:hover:not(:disabled),
+.duplicate-btn:hover:not(:disabled),
 .redo-btn:hover:not(:disabled) {
-  background-color: rgba(56, 189, 248, 0.15);
-  border-color: #38bdf8;
-  color: #38bdf8;
+  background-color: rgba(206, 239, 172, 0.15);
+  border-color: var(--ac-accent);
+  color: var(--ac-accent);
 }
 
 .undo-btn:disabled,
+.duplicate-btn:disabled,
 .redo-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -601,9 +604,9 @@
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
-  background-color: rgba(56, 189, 248, 0.15);
-  color: #38bdf8;
-  border: 1px solid rgba(56, 189, 248, 0.4);
+  background-color: rgba(206, 239, 172, 0.15);
+  color: var(--ac-accent);
+  border: 1px solid rgba(206, 239, 172, 0.4);
   border-radius: var(--radius-sm);
   padding: 0.2rem 0.6rem;
   font-size: 0.7rem;
@@ -615,7 +618,7 @@
 .split-inspector-btn:hover:not(:disabled) {
   background-color: #0284c7;
   color: #ffffff;
-  border-color: #38bdf8;
+  border-color: var(--ac-accent);
 }
 
 .split-inspector-btn:disabled {
@@ -699,8 +702,8 @@
 }
 
 .save-status-saving {
-  color: #38bdf8;
-  background-color: rgba(56, 189, 248, 0.1);
+  color: var(--ac-accent);
+  background-color: rgba(206, 239, 172, 0.1);
 }
 
 .save-status-saved {
@@ -728,9 +731,9 @@
 
 /* Clip Type Themes */
 .timeline-clip-video {
-  background: linear-gradient(135deg, #312e81 0%, #1e1b4b 100%);
-  border: 1px solid #6366f1;
-  border-left: 4px solid #818cf8;
+  background: linear-gradient(135deg, #394b30 0%, #263121 100%);
+  border: 1px solid #779563;
+  border-left: 4px solid #b4d69e;
 }
 
 .timeline-clip-audio {
@@ -898,7 +901,7 @@
 .preview-time-badge {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.85rem;
-  background-color: #0b1322;
+  background-color: var(--bg-primary);
   border: 1px solid var(--border-color);
   padding: 0.25rem 0.6rem;
   border-radius: var(--radius-sm);
@@ -915,7 +918,7 @@
 .preview-screen-wrapper {
   position: relative;
   min-height: 280px;
-  background-color: #050914;
+  background-color: #0c0f0c;
 }
 
 .preview-spinner-overlay {
@@ -959,7 +962,7 @@
 
 .gap-subtitle {
   font-size: 0.85rem;
-  color: #94a3b8;
+  color: var(--text-secondary);
   margin-bottom: 0.5rem;
   font-variant-numeric: tabular-nums;
 }
@@ -985,10 +988,10 @@
   flex: 1;
   min-width: 0;
   height: 24px;
-  background-color: #0f172a;
-  border: 1px solid #38bdf8;
+  background-color: var(--bg-primary);
+  border: 1px solid var(--ac-accent);
   border-radius: var(--radius-sm, 4px);
-  color: var(--text-primary, #f8fafc);
+  color: var(--text-primary, var(--text-primary));
   font-size: 0.8rem;
   padding: 0 0.4rem;
   outline: none;
@@ -1050,7 +1053,7 @@
   background-color: rgba(255, 255, 255, 0.05);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 3px;
-  color: var(--text-muted, #94a3b8);
+  color: var(--text-muted, var(--text-secondary));
   font-size: 0.7rem;
   cursor: pointer;
   transition: all 0.15s ease;
@@ -1059,7 +1062,7 @@
 
 .track-action-btn:hover:not(:disabled) {
   background-color: rgba(255, 255, 255, 0.15);
-  color: var(--text-primary, #f8fafc);
+  color: var(--text-primary, var(--text-primary));
   border-color: rgba(255, 255, 255, 0.25);
 }
 
@@ -1083,9 +1086,9 @@
 }
 
 .add-track-btn {
-  background-color: rgba(56, 189, 248, 0.15);
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  color: #38bdf8;
+  background-color: rgba(206, 239, 172, 0.15);
+  border: 1px solid rgba(206, 239, 172, 0.35);
+  color: var(--ac-accent);
   font-size: 0.8rem;
   font-weight: 600;
   padding: 0.35rem 0.65rem;
@@ -1098,8 +1101,8 @@
 }
 
 .add-track-btn:hover {
-  background-color: rgba(56, 189, 248, 0.25);
-  border-color: #38bdf8;
+  background-color: rgba(206, 239, 172, 0.25);
+  border-color: var(--ac-accent);
   color: #7dd3fc;
 }
 
@@ -1108,8 +1111,8 @@
   top: calc(100% + 4px);
   right: 0;
   min-width: 200px;
-  background-color: #0f172a;
-  border: 1px solid var(--border-color, #334155);
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-color, var(--border-color));
   border-radius: var(--radius-md, 6px);
   box-shadow: 0 10px 25px rgba(0, 0, 0, 0.6);
   z-index: 100;
@@ -1132,7 +1135,7 @@
   cursor: pointer;
   text-align: left;
   transition: background-color 0.15s ease;
-  color: var(--text-primary, #f8fafc);
+  color: var(--text-primary, var(--text-primary));
 }
 
 .add-track-menu-item:hover {
@@ -1151,12 +1154,12 @@
 .add-track-menu-item .menu-title {
   font-size: 0.825rem;
   font-weight: 600;
-  color: var(--text-primary, #f8fafc);
+  color: var(--text-primary, var(--text-primary));
 }
 
 .add-track-menu-item .menu-sub {
   font-size: 0.7rem;
-  color: var(--text-muted, #94a3b8);
+  color: var(--text-muted, var(--text-secondary));
 }
 
 /* Empty Tracks Card */
@@ -1183,7 +1186,7 @@
   background: none;
   border: 1px dashed rgba(255, 255, 255, 0.2);
   border-radius: 4px;
-  color: var(--text-muted, #94a3b8);
+  color: var(--text-muted, var(--text-secondary));
   font-size: 0.75rem;
   padding: 0.25rem 0.6rem;
   cursor: pointer;
@@ -1192,8 +1195,8 @@
 
 .timeline-add-track-footer-btn:hover {
   background-color: rgba(255, 255, 255, 0.06);
-  border-color: #38bdf8;
-  color: #38bdf8;
+  border-color: var(--ac-accent);
+  color: var(--ac-accent);
 }
 
 .timeline-export-btn {
@@ -1229,8 +1232,8 @@
 }
 
 .export-modal-dialog {
-  background-color: #0f172a;
-  border: 1px solid #334155;
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-color);
   border-radius: 12px;
   width: 100%;
   max-width: 540px;
@@ -1245,8 +1248,8 @@
   align-items: center;
   justify-content: space-between;
   padding: 1.25rem 1.5rem;
-  border-bottom: 1px solid #1e293b;
-  background-color: #1e293b;
+  border-bottom: 1px solid var(--bg-card-hover);
+  background-color: var(--bg-card-hover);
 }
 
 .export-modal-title-group {
@@ -1263,13 +1266,13 @@
   margin: 0;
   font-size: 1.15rem;
   font-weight: 700;
-  color: #f8fafc;
+  color: var(--text-primary);
 }
 
 .export-modal-close-btn {
   background: none;
   border: none;
-  color: #94a3b8;
+  color: var(--text-secondary);
   font-size: 1.1rem;
   cursor: pointer;
   padding: 0.25rem 0.5rem;
@@ -1278,7 +1281,7 @@
 
 .export-modal-close-btn:hover {
   background-color: rgba(255, 255, 255, 0.1);
-  color: #f8fafc;
+  color: var(--text-primary);
 }
 
 .export-modal-body {
@@ -1316,8 +1319,8 @@
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 0.75rem;
-  background-color: #1e293b;
-  border: 1px solid #334155;
+  background-color: var(--bg-card-hover);
+  border: 1px solid var(--border-color);
   border-radius: 8px;
   padding: 1rem;
 }
@@ -1331,13 +1334,13 @@
 .spec-label {
   font-size: 0.7rem;
   text-transform: uppercase;
-  color: #94a3b8;
+  color: var(--text-secondary);
   font-weight: 600;
 }
 
 .spec-val {
   font-size: 0.95rem;
-  color: #f8fafc;
+  color: var(--text-primary);
   font-weight: 600;
 }
 
@@ -1346,14 +1349,14 @@
   align-items: center;
   justify-content: center;
   gap: 0.75rem;
-  color: #94a3b8;
+  color: var(--text-secondary);
   padding: 1rem;
   font-size: 0.9rem;
 }
 
 .export-job-card {
-  background-color: #1e293b;
-  border: 1px solid #334155;
+  background-color: var(--bg-card-hover);
+  border: 1px solid var(--border-color);
   border-radius: 8px;
   padding: 1.25rem;
   display: flex;
@@ -1372,13 +1375,13 @@
   font-weight: 600;
   padding: 0.25rem 0.6rem;
   border-radius: 6px;
-  background-color: #334155;
-  color: #38bdf8;
+  background-color: var(--border-color);
+  color: var(--ac-accent);
 }
 
 .job-id-label {
   font-size: 0.75rem;
-  color: #94a3b8;
+  color: var(--text-secondary);
   font-family: monospace;
 }
 
@@ -1397,20 +1400,20 @@
 
 .progress-percentage {
   font-weight: 700;
-  color: #38bdf8;
+  color: var(--ac-accent);
 }
 
 .progress-bar-track {
   width: 100%;
   height: 8px;
-  background-color: #0f172a;
+  background-color: var(--bg-primary);
   border-radius: 9999px;
   overflow: hidden;
 }
 
 .progress-bar-fill {
   height: 100%;
-  background: linear-gradient(90deg, #38bdf8, #818cf8);
+  background: linear-gradient(90deg, var(--ac-accent), #b4d69e);
   border-radius: 9999px;
   transition: width 0.3s ease;
 }
@@ -1431,7 +1434,7 @@
 
 .export-meta-text {
   font-size: 0.8rem;
-  color: #94a3b8;
+  color: var(--text-secondary);
   margin-top: 0.2rem;
 }
 
@@ -1464,11 +1467,11 @@
 
 .export-modal-footer {
   padding: 1rem 1.5rem;
-  border-top: 1px solid #1e293b;
+  border-top: 1px solid var(--bg-card-hover);
   display: flex;
   justify-content: flex-end;
   gap: 0.75rem;
-  background-color: #0f172a;
+  background-color: var(--bg-primary);
 }
 
 .export-submit-btn {
@@ -1480,9 +1483,9 @@
 }
 
 .timeline-agent-btn {
-  background-color: #1e1b4b;
-  border: 1px solid #4f46e5;
-  color: #c7d2fe;
+  background-color: #263121;
+  border: 1px solid #52694a;
+  color: #daeacd;
   font-size: 0.8rem;
   font-weight: 600;
   padding: 0.4rem 0.8rem;
@@ -1495,23 +1498,23 @@
 }
 
 .timeline-agent-btn:hover {
-  background-color: #312e81;
-  border-color: #6366f1;
+  background-color: #394b30;
+  border-color: #779563;
 }
 
 .timeline-agent-btn.active {
-  background-color: #4338ca;
+  background-color: #415737;
   color: #ffffff;
-  border-color: #818cf8;
+  border-color: #b4d69e;
 }
 
 .timeline-agent-executing-badge {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  background-color: #312e81;
-  color: #a5b4fc;
-  border: 1px solid #4f46e5;
+  background-color: #394b30;
+  color: #cfdfc3;
+  border: 1px solid #52694a;
   font-size: 0.72rem;
   font-weight: 600;
   padding: 0.2rem 0.5rem;

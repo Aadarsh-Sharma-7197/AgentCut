@@ -49,14 +49,18 @@ export type ProposedOperationType =
   | "split_clip"
   | "trim_clip"
   | "move_clip"
-  | "delete_clip";
+  | "delete_clip"
+  | "add_broll_overlay"
+  | "add_floating_captions";
 
 export const SUPPORTED_PROPOSED_OPERATIONS = [
   "remove_silence",
   "split_clip",
   "trim_clip",
   "move_clip",
-  "delete_clip"
+  "delete_clip",
+  "add_broll_overlay",
+  "add_floating_captions"
 ] as const;
 
 export type PlanStatus =
@@ -157,7 +161,17 @@ export interface AgentRequest {
   completedAt?: string;
 }
 
+export interface EditorSelection {
+  playhead: number;
+  revision: number;
+  sourceId?: string;
+  clipId?: string;
+  visibleSourceIds: string[];
+}
+
 export interface CreateAgentRequestDTO {
+  selection?: EditorSelection;
+  replyTo?: string;
   prompt: string;
   maxIterations?: number;
   maxToolCalls?: number;

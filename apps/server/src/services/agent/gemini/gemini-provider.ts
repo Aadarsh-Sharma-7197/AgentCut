@@ -4,7 +4,7 @@ import type { AgentPlanProvider, AgentExecutionContext } from "../agent-context.
 import type { AgentToolRegistry } from "../agent-tools.js";
 import { type GeminiConfig } from "../../../config/gemini.config.js";
 import {
-  GEMINI_AGENT_DECISION_SCHEMA,
+  GEMINI_DECISION_JSON_SCHEMA,
   MAX_GEMINI_RESPONSE_BYTES,
   validateGeminiDecision
 } from "./gemini-schema.js";
@@ -28,13 +28,15 @@ export interface GeminiClientLike {
 
 export class GeminiPlanProvider implements AgentPlanProvider {
   private readonly client: GeminiClientLike;
+  private activeModel: string;
 
   constructor(
     private readonly config: GeminiConfig,
     private readonly toolRegistry: AgentToolRegistry,
     client?: GeminiClientLike
   ) {
-    this.client = (client ?? new GoogleGenAI({ apiKey: config.apiKey })) as unknown as GeminiClientLike;
+    this.client = (client ?? new GoogleGenAI({ apiKey: config.apiKey, apiVersion: "v1beta" })) as unknown as GeminiClientLike;
+    this.activeModel = config.model;
   }
 
   public async generateStep(context: AgentExecutionContext): Promise<AgentStepDecision> {
@@ -45,46 +47,42 @@ export class GeminiPlanProvider implements AgentPlanProvider {
       this.toolRegistry
     );
 
-    let timeoutTimer: NodeJS.Timeout | null = null;
-
+    const fallback = process.env.GEMINI_FALLBACK_MODEL?.trim() || "gemini-2.5-flash";
+    const budget = Math.max(1, Math.min(this.config.timeoutMs, context.startedAt + context.limits.timeoutMs - Date.now()));
+    const deadline = Date.now() + budget;
+    const generate = async (model: string, attemptMs: number) => {
+      const controller = new AbortController();
+      const cancel = () => controller.abort(new AgentCancellationError());
+      context.signal.addEventListener("abort", cancel, {once:true});
+      if (context.signal.aborted) cancel();
+      const timer = setTimeout(() => controller.abort(new AgentTimeoutError(attemptMs)), attemptMs);
+      try {
+        const stopped = new Promise<never>((_,reject) => {
+          if (controller.signal.aborted) reject(controller.signal.reason);
+          else controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {once:true});
+        });
+        return await Promise.race([stopped, this.client.models.generateContent({
+          model, contents:userContent,
+          config:{systemInstruction, abortSignal:controller.signal, responseMimeType:"application/json",
+            responseJsonSchema:GEMINI_DECISION_JSON_SCHEMA, maxOutputTokens:this.config.maxOutputTokens,
+            temperature:this.config.temperature,
+            ...(model === "gemini-2.5-flash" ? {thinkingConfig:{thinkingBudget:0}} : {})}
+        })]);
+      } finally {
+        clearTimeout(timer);
+        context.signal.removeEventListener("abort",cancel);
+      }
+    };
     try {
-      // Build a promise with timeout and cancellation races
-      const generatePromise = this.client.models.generateContent({
-        model: this.config.model,
-        contents: userContent,
-        config: {
-          systemInstruction,
-          responseMimeType: "application/json",
-          responseSchema: GEMINI_AGENT_DECISION_SCHEMA,
-          maxOutputTokens: this.config.maxOutputTokens,
-          temperature: this.config.temperature
-        }
+      const primary = this.activeModel;
+      const response = await generate(primary, primary === fallback ? budget : Math.max(1, Math.floor(budget / 2))).catch(err => {
+        context.checkCancellation();
+        if (primary === fallback || (!(err instanceof AgentTimeoutError) && Number(err?.status) !== 503)) throw err;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new AgentTimeoutError(budget);
+        this.activeModel = fallback;
+        return generate(fallback, remaining);
       });
-
-      const abortPromise = new Promise<never>((_, reject) => {
-        if (context.signal.aborted) {
-          reject(new AgentCancellationError());
-          return;
-        }
-        context.signal.addEventListener(
-          "abort",
-          () => reject(new AgentCancellationError()),
-          { once: true }
-        );
-      });
-
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutTimer = setTimeout(() => {
-          reject(new AgentTimeoutError(this.config.timeoutMs));
-        }, this.config.timeoutMs);
-      });
-
-      const response = await Promise.race([
-        generatePromise,
-        abortPromise,
-        timeoutPromise
-      ]);
-
       context.checkCancellation();
 
       const rawText = response.text;
@@ -113,14 +111,14 @@ export class GeminiPlanProvider implements AgentPlanProvider {
         );
       }
 
-      return validateGeminiDecision(parsedJson, this.toolRegistry);
+      return validateGeminiDecision(parsedJson, this.toolRegistry, context);
     } catch (err) {
       if (err instanceof AgentCancellationError || context.signal.aborted) {
         throw new AgentCancellationError();
       }
 
       if (err instanceof AgentTimeoutError) {
-        throw err;
+        return {type:"fail",error:"The editing model did not respond before its deadline. Please retry the command."};
       }
 
       if (err instanceof AgentValidationError || err instanceof AgentSecurityError) {
@@ -156,7 +154,7 @@ export class GeminiPlanProvider implements AgentPlanProvider {
       ) {
         return {
           type: "fail",
-          error: "Gemini provider is currently unavailable. Please check your network connection."
+          error: "The editing model is temporarily unavailable. Retry the command in a moment."
         };
       }
 
@@ -165,10 +163,6 @@ export class GeminiPlanProvider implements AgentPlanProvider {
         type: "fail",
         error: `Gemini provider error: ${sanitized}`
       };
-    } finally {
-      if (timeoutTimer) {
-        clearTimeout(timeoutTimer);
-      }
     }
   }
 }

@@ -1,3 +1,4 @@
+import { validCaptionEdit } from "./captions.js";
 import type { Timeline, Track, Clip, TrackType } from "./types.js";
 import type { MediaAsset } from "../index.js";
 
@@ -142,6 +143,9 @@ export function validateTrack(
     errors.push({ path: `${prefix}.name`, message: "Track name must be a non-empty string." });
   }
 
+  if (track.role !== undefined && (track.role !== "broll" || track.type !== "video")) {
+    errors.push({path: `${prefix}.role`, message: "Only video tracks can have the B-roll role."});
+  }
   if (!VALID_TRACK_TYPES.includes(track.type)) {
     errors.push({
       path: `${prefix}.type`,
@@ -217,6 +221,11 @@ export function validateTimeline(
         message: "Timeline frameRate must be a positive finite number."
       });
     }
+  }
+
+  const edits = timeline.settings?.captionEdits;
+  if (edits !== undefined && (!Array.isArray(edits) || !edits.every(validCaptionEdit))) {
+    errors.push({path:"timeline.settings.captionEdits", message:"Invalid caption edits."});
   }
 
   // Build assets lookup map if provided

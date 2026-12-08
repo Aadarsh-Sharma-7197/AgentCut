@@ -1,0 +1,71 @@
+.app-container {
+  font-family: var(--ac-font);
+  color: var(--ac-ink);
+  background: var(--ac-bg);
+  color-scheme: dark;
+}
+.app-container button, .app-container input, .app-container textarea { font-family: inherit; }
+.app-container :focus-visible { outline: 2px solid var(--ac-accent); outline-offset: 3px; }
+.app-header { background: var(--ac-bg); }
+.header-content, .main-content { width: min(91rem, 91%); max-width: none; padding-inline: 0; }
+.header-content { padding-block: 1.2rem; }
+.brand-wrapper { color: var(--ac-ink); background: none; border: 0; padding: .25rem; }
+.brand-title { font-size: 1.45rem; letter-spacing: -.065em; font-weight: 650; }
+.studio-context { color: var(--ac-muted); font-size: .94rem; border-left: 1px solid var(--ac-edge); padding-left: .85rem; margin-left: .2rem; }
+.studio-home { color: var(--ac-muted); text-decoration: none; font-size: .9rem; }
+.studio-home:hover { color: var(--ac-ink); }
+.main-content { padding-block: 1.75rem 4rem; }
+.studio-intro { position: relative; isolation: isolate; overflow: hidden; border-block-end: 1px solid var(--ac-edge); padding: clamp(2rem,5vw,5rem) 0; margin-bottom: 2rem; }
+.studio-intro .section-title, .workspace-title { font-weight: 530; letter-spacing: -.06em; line-height: 1.06; overflow-wrap: anywhere; }
+.studio-intro .section-title { font-size: clamp(3rem,6vw,5.5rem); margin-bottom: 1.35rem; }
+.studio-ribbon { position: absolute; inset: 0 0 0 auto; width: 40%; z-index: -1; }
+.workspace-title { font-size: clamp(2.25rem,4vw,3.8rem); }
+.btn { border-radius: 99px; }
+.btn-primary, .btn-generate, .play-pause-btn, .timeline-export-btn, .export-submit-btn, .btn-approve { color: var(--ac-bg); background: var(--ac-accent); }
+.project-grid { grid-template-columns: repeat(auto-fill,minmax(min(100%,20rem),1fr)); }
+.project-card { padding: 1.5rem; border-top: 2px solid #899c7b; }
+.project-name { font-size: 1.45rem; font-weight: 550; letter-spacing: -.035em; }
+.card-actions { justify-content: space-between; }
+.card-actions .btn { flex: none; }
+.card-actions .btn-danger { background: transparent; color: var(--text-secondary); border-color: transparent; }
+.card-actions .btn-danger:hover { color: #ffd3cd; background: #432b29; }
+.empty-state { max-width: none; margin: 1rem 0; border: 1px solid var(--ac-edge); }
+.empty-title, .modal-title, .media-section-title { font-weight: 550; letter-spacing: -.035em; }
+.empty-desc { margin-inline: auto; }
+.empty-sequence { width: 6rem; height: 2rem; display: flex; align-items: center; gap: 3px; border-block: 1px solid var(--ac-edge); margin-bottom: .85rem; }
+.empty-sequence i { height: .85rem; width: 24%; border-radius: 2px; background: #859975; }
+.empty-sequence i:nth-child(2) { width: 42%; background: var(--ac-accent); }
+.timeline-toolbar-left, .timeline-toolbar-center, .timeline-toolbar-right, .preview-transport-row, .video-player-header { flex-wrap: wrap; }
+.timeline-toolbar-center, .timeline-toolbar-right { min-width: 0; }
+.plan-review-card, .timeline-editor-wrapper, .export-modal-dialog { box-shadow: none; }
+.studio-intro .btn:hover, .timeline-export-btn:hover, .btn-generate:hover:not(:disabled) { background: var(--accent-hover); }
+@media (max-width: 650px) {
+  .header-content, .main-content { width: calc(100% - 2rem); }
+  .studio-ribbon { width: 35%; }
+  .studio-intro .section-title { max-width: 65%; }
+  .workspace-title-row > div { min-width: 0; max-width: 100%; }
+  .timeline-toolbar { padding: .75rem; gap: .75rem; }
+  .agent-prompt-form, .plan-header-row { flex-wrap: wrap; }
+  .agent-prompt-input { min-width: min(100%,12rem); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-container *, .app-container *::before, .app-container *::after { transition-duration: 0s; animation-duration: .01ms; animation-iteration-count: 1; }
+}
+.project-grid .library-project { padding: 0; overflow: hidden; border: 1px solid var(--ac-edge); border-radius: 16px; background: #1a1e1a; justify-content: flex-start; transition: transform .22s ease, border-color .22s ease; }
+.library-project:focus-within,.library-project:hover { border-color: var(--cover-ink); }
+.project-cover { border: 0; isolation: isolate; width: 100%; height: clamp(8rem,12vw,12rem); position: relative; overflow: hidden; text-align: left; cursor: pointer; background: radial-gradient(ellipse at 20% 120%,var(--cover-ink),transparent 80%),var(--cover-paper); }
+.cover-orbits { position: absolute; inset: -62% -4% -110% 30%; transform: rotate(var(--tilt)) scale(1); transition: transform .55s cubic-bezier(.2,.65,.2,1); }
+.cover-orbits i { position: absolute; border: 2px solid var(--cover-ink); border-radius: 48%; opacity: .8; }
+.project-cover:hover .cover-orbits, .project-cover:focus-visible .cover-orbits { transform: rotate(calc(var(--tilt) + 8deg)) scale(1.08); }
+.cover-monogram { position: absolute; left: 5%; bottom: -13%; font: 500 clamp(6rem,9vw,10rem)/1.1 Georgia,serif; color: #152019; opacity: .7; }
+.cover-play { position: absolute; bottom: 12px; right: 12px; display: grid; place-items: center; width: 33px; height: 33px; border: 1px solid #ffffff70; border-radius: 50%; background: #121614aa; color: white; }
+.project-body { padding: 1rem 1.1rem; }
+.project-body time { color: var(--ac-muted); font-size: .82rem; }
+.project-tools,.rename-project > div { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; margin-top: 1rem; }
+.project-tools button,.rename-project button { border: 1px solid transparent; border-radius: 7px; padding: .4rem .6rem; cursor: pointer; color: var(--ac-muted); background: transparent; font-size: .82rem; }
+.project-tools .project-open,.rename-project button:first-child { margin-right: auto; color: var(--ac-ink); border-color: var(--ac-edge); background: #292f28; }
+.project-tools button:hover,.rename-project button:hover { background: #333b32; color: white; }
+.project-tools .project-remove:hover { color: #ffc2b5; }
+.rename-project label { display: grid; gap: .3rem; font-size: .82rem; }
+.rename-project input { width: 100%; border-radius: 6px; border: 1px solid var(--ac-edge); padding: .45rem; color: inherit; background: var(--ac-bg); }
+@media(prefers-reduced-motion:reduce) { .project-grid .library-project,.project-cover .cover-orbits { transition: none; transform: none; } }

@@ -5,6 +5,7 @@ import {
   trimClip,
   moveClip,
   deleteClip,
+  addBrollOverlay,
   generateId
 } from "./operations.js";
 import { cloneTimeline } from "./history.js";
@@ -519,6 +520,18 @@ export function executeEditingPlan(
 
     try {
       switch (op.type) {
+        case "add_broll_overlay": {
+          const {sourceStart, sourceEnd, timelineStart} = op.timeRange ?? {};
+          if (!op.assetId || sourceStart === undefined || sourceEnd === undefined || timelineStart === undefined) {
+            throw new Error("B-roll needs an imported asset, source in/out points and a timeline position.");
+          }
+          workingTimeline = addBrollOverlay(workingTimeline, {id: options?.idGenerator?.() ?? generateId(),
+            assetId: op.assetId, sourceStart, sourceEnd, timelineStart}, options);
+          break;
+        }
+        case "add_floating_captions":
+          workingTimeline.settings = {...workingTimeline.settings, floatingCaptions:true};
+          break;
         case "split_clip": {
           const res = executeSplitClip(workingTimeline, op, options);
           workingTimeline = res.timeline;

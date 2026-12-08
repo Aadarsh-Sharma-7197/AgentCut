@@ -69,7 +69,9 @@ export function validateRenderPlan(plan: RenderPlan): RenderPlanValidationResult
   }
 
   // 5b. Multi-track video compositing overlap check across enabled video tracks
-  const sortedVideoClips = [...plan.videoClips].sort((a, b) => a.timelineStart - b.timelineStart);
+  const overlays = new Set(enabledTracks.filter(t => t.type === "video" && t.role === "broll").map(t => t.trackId));
+  if (overlays.size > 1) errors.push("Enable one B-roll track at a time.");
+  const sortedVideoClips = plan.videoClips.filter(c => !overlays.has(c.trackId)).sort((a, b) => a.timelineStart - b.timelineStart);
   for (let i = 0; i < sortedVideoClips.length - 1; i++) {
     const current = sortedVideoClips[i];
     const next = sortedVideoClips[i + 1];

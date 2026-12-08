@@ -43,6 +43,7 @@ export const GEMINI_AGENT_DECISION_SCHEMA = {
     approvalPlan: {
       type: "OBJECT",
       description: "Required when decisionType is 'ask_approval'.",
+      required: ["description", "editingPlan"],
       properties: {
         description: {
           type: "STRING",
@@ -68,6 +69,7 @@ export const GEMINI_AGENT_DECISION_SCHEMA = {
         editingPlan: {
           type: "OBJECT",
           description: "Structured editing plan containing proposed editing operations and evidence.",
+          required: ["summary", "operations"],
           properties: {
             id: { type: "STRING" },
             summary: { type: "STRING" },
@@ -79,7 +81,7 @@ export const GEMINI_AGENT_DECISION_SCHEMA = {
                   id: { type: "STRING" },
                   type: {
                     type: "STRING",
-                    enum: ["remove_silence", "split_clip", "trim_clip", "move_clip", "delete_clip"]
+                    enum: [...SUPPORTED_PROPOSED_OPERATIONS]
                   },
                   description: { type: "STRING" },
                   explanation: { type: "STRING" },
@@ -89,6 +91,7 @@ export const GEMINI_AGENT_DECISION_SCHEMA = {
                   timeRange: {
                     type: "OBJECT",
                     properties: {
+                      anchor: { type: "STRING", enum: ["playhead", "absolute"] },
                       sourceStart: { type: "NUMBER" },
                       sourceEnd: { type: "NUMBER" },
                       timelineStart: { type: "NUMBER" },
@@ -139,6 +142,30 @@ export const GEMINI_AGENT_DECISION_SCHEMA = {
   required: ["decisionType"]
 };
 
+// Gemini supports JSON Schema anyOf. Each branch requires its own payload.
+const fields = GEMINI_AGENT_DECISION_SCHEMA.properties;
+function jsonSchemaField(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(jsonSchemaField);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, field]) => [
+    key, key === "type" && typeof field === "string" ? field.toLowerCase() : jsonSchemaField(field)
+  ]));
+}
+export const GEMINI_DECISION_JSON_SCHEMA = {
+  anyOf: ([
+    ["tool_call", "toolCall"], ["ask_approval", "approvalPlan"],
+    ["finish", "result"], ["fail", "failureReason"]
+  ] as const).map(([decisionType, payload]) => ({
+    type: "object",
+    properties: {
+      decisionType: {type:"string", enum:[decisionType]},
+      explanation: {type:"string"},
+      [payload]: jsonSchemaField(fields[payload])
+    },
+    required: ["decisionType", payload]
+  }))
+};
+
 const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "decisionType",
   "explanation",
@@ -153,7 +180,8 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
  */
 export function validateGeminiDecision(
   raw: unknown,
-  toolRegistry?: AgentToolRegistry
+  toolRegistry?: AgentToolRegistry,
+  context?: { projectId: string; requestId: string; editor?: {playhead:number} }
 ): AgentStepDecision {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new AgentValidationError("Model response must be a non-empty JSON object.");
@@ -315,7 +343,7 @@ export function validateGeminiDecision(
             );
           }
         }
-        validatedEditingPlan = validateEditingPlan(planObj.editingPlan);
+        validatedEditingPlan = validateEditingPlan(planObj.editingPlan, context?.projectId, context?.requestId, context?.editor?.playhead);
         validatedEditingPlan.status = "proposed";
       } else if (validatedActions.length > 0) {
         const ops = validatedActions
@@ -334,8 +362,8 @@ export function validateGeminiDecision(
         if (ops.length > 0) {
           validatedEditingPlan = {
             id: crypto.randomUUID(),
-            requestId: crypto.randomUUID(),
-            projectId: "default",
+            requestId: context?.requestId ?? crypto.randomUUID(),
+            projectId: context?.projectId ?? "default",
             summary: description.trim(),
             operations: ops,
             status: "proposed",

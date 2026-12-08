@@ -213,7 +213,21 @@ export function validateTranscriptData(data: any, audioDuration: number): Transc
  * - Serialized execution.
  * - Atomic persistence of transcript.json.
  */
-export async function requestTranscription(
+const pendingRequests = new Map<string,{signature:string;promise:Promise<TranscriptionArtifact>}>();
+export async function requestTranscription(projectId:string, assetId:string, rawParams?:Partial<TranscriptionParameters>): Promise<TranscriptionArtifact> {
+  const params = validateTranscriptionParameters(rawParams);
+  const key = projectId + ":" + assetId;
+  const signature = JSON.stringify(params);
+  const pending = pendingRequests.get(key);
+  if (pending) {
+    if (pending.signature !== signature) throw new Error("Transcription is already running with different settings.");
+    return pending.promise;
+  }
+  const promise = runTranscription(projectId,assetId,params);
+  pendingRequests.set(key,{signature,promise});
+  try { return await promise; } finally { pendingRequests.delete(key); }
+}
+async function runTranscription(
   projectId: string,
   assetId: string,
   rawParams?: Partial<TranscriptionParameters>

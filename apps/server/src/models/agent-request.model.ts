@@ -9,6 +9,7 @@ import type {
   AgentResult,
   ExecutionReceipt
 } from "@agentcut/shared";
+import type { EditorSnapshot } from "../services/agent/agent-context.js";
 import { getDB } from "../config/db.js";
 
 export interface AgentRequestDocument {
@@ -16,6 +17,7 @@ export interface AgentRequestDocument {
   requestId: string;
   projectId: string;
   prompt: string;
+  editor?: EditorSnapshot;
   status: AgentRequestStatus;
   iterations: number;
   toolCallsCount: number;

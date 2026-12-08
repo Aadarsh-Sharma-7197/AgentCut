@@ -1,6 +1,9 @@
+import { ObjectId } from "mongodb";
+import { getDB } from "../config/db.js";
 import { Router } from "express";
 import {
   createProjectHandler,
+  renameProjectHandler,
   getAllProjectsHandler,
   getProjectByIdHandler,
   deleteProjectHandler
@@ -15,7 +18,17 @@ export const projectRouter = Router();
 
 projectRouter.post("/", createProjectHandler);
 projectRouter.get("/", getAllProjectsHandler);
+projectRouter.use("/:id", async (req, res, next) => {
+  try {
+    const id = req.params.id;
+    if (!ObjectId.isValid(id)) { res.status(400).json({error:"Invalid project ID."}); return; }
+    const project = await getDB().collection("projects").findOne({_id:new ObjectId(id),ownerId:res.locals.user.id},{projection:{_id:1}});
+    if (!project) { res.status(404).json({error:"Project not found in your studio."}); return; }
+    next();
+  } catch(error) { next(error); }
+});
 projectRouter.get("/:id", getProjectByIdHandler);
+projectRouter.patch("/:id", renameProjectHandler);
 projectRouter.delete("/:id", deleteProjectHandler);
 
 // Mount media assets routes under /api/projects/:projectId/media

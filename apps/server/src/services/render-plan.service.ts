@@ -48,7 +48,7 @@ export async function validateServerRenderPlan(
   // Validate supported track configurations for single-pass cut rendering:
   // - Exactly one enabled video track
   // - At most one enabled audio track
-  const enabledVideoTracks = plan.tracks.filter((t) => t.enabled && t.type === "video");
+  const enabledVideoTracks = plan.tracks.filter((t) => t.enabled && t.type === "video" && t.role !== "broll");
   if (enabledVideoTracks.length !== 1) {
     errors.push(
       `Rendering currently supports exactly one enabled video track. Found ${enabledVideoTracks.length} enabled video track(s).`

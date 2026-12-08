@@ -1,4 +1,5 @@
 import { Router, Request, Response, NextFunction } from "express";
+import { uploadRouter } from "./upload.routes.js";
 import multer from "multer";
 import {
   uploadMiddleware,
@@ -43,6 +44,7 @@ function handleUpload(req: Request, res: Response, next: NextFunction) {
   });
 }
 
+mediaRouter.use("/uploads",uploadRouter);
 mediaRouter.post("/", handleUpload, uploadMediaHandler);
 mediaRouter.get("/", getMediaListHandler);
 mediaRouter.get("/:assetId", getMediaAssetHandler);

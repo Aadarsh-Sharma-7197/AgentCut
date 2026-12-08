@@ -1,0 +1,68 @@
+/* Hallmark · AgentCut audio comparison · dark editing room / celadon */
+/* The sample waveform and its highlighted pause are measured from the demo audio. */
+.cut-demo {
+  --demo-ink: #f1f3ed;
+  --demo-copy: #b5bab3;
+  --demo-accent: #c1f7cf;
+  --demo-base: #101412;
+  --demo-border: #3d443e;
+  --demo-panel: #191e1a;
+  --demo-gap: #263329;
+  --demo-bars: #869788;
+  --demo-font: "Inter", "Segoe UI", sans-serif;
+  --demo-time-font: "IBM Plex Mono", Consolas, monospace;
+  color: var(--demo-ink);
+  max-width: 82rem;
+  margin: auto;
+  padding: clamp(3rem, 7vw, 7rem) clamp(1.25rem, 5vw, 5rem);
+  display: grid;
+  grid-template-columns: minmax(0, .85fr) minmax(0, 1.25fr);
+  align-items: center;
+  gap: clamp(2rem, 7vw, 7rem);
+  scroll-margin-top: 2rem;
+  font-family: var(--demo-font);
+}
+.cut-demo-copy h2 {
+  font-size: clamp(2.65rem, 5.4vw, 5.2rem);
+  font-weight: 500;
+  letter-spacing: -.065em;
+  line-height: 1;
+  overflow-wrap: break-word;
+}
+.cut-demo-copy p { max-width: 33ch; margin-top: 1.2rem; font-size: 1.07rem; color: var(--demo-copy); }
+.cut-demo-console { padding: clamp(1rem, 2.7vw, 2rem); background: var(--demo-panel); border: 1px solid var(--demo-border); border-radius: 1rem; }
+.cut-demo-head, .cut-demo-controls { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+.cut-demo-switch { display: inline-flex; background: var(--demo-base); border: 1px solid var(--demo-border); border-radius: 999px; padding: 3px; }
+.cut-demo button { border: 0; cursor: pointer; font-family: inherit; font-size: .9rem; }
+.cut-demo-switch button { background: transparent; color: var(--demo-copy); padding: .48rem .8rem; border-radius: 999px; }
+.cut-demo-switch button:hover { color: var(--demo-ink); }
+.cut-demo-switch button[aria-pressed="true"] { background: var(--demo-accent); color: var(--demo-base); }
+.cut-demo :focus-visible { outline: 2px solid var(--demo-accent); outline-offset: 4px; }
+.cut-demo-duration, .cut-demo-pause-time { color: var(--demo-copy); font-family: var(--demo-time-font); font-size: .85rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cut-demo-wave { height: clamp(4.5rem, 8vw, 6.5rem); margin: 1.5rem 0 1rem; display: flex; gap: 2px; align-items: center; position: relative; isolation: isolate; }
+.cut-demo-gap { position: absolute; inset-block: 0; background: repeating-linear-gradient(120deg, transparent 0 5px, var(--demo-gap) 5px 6px); border-inline: 1px dashed var(--demo-bars); z-index: -1; }
+.cut-demo-wave i { flex: 1; min-width: 0; background: var(--demo-bars); border-radius: 2px; }
+.cut-demo-wave i.heard { background: var(--demo-accent); }
+.cut-demo-play { min-height: 44px; display: inline-flex; align-items: center; gap: .65rem; background: transparent; color: var(--demo-ink); }
+.cut-demo-play:hover { color: var(--demo-accent); }
+.cut-demo-play-icon { width: 0; height: 0; border-top: 6px solid transparent; border-bottom: 6px solid transparent; border-left: 9px solid currentColor; }
+.cut-demo-pause-icon { width: 9px; height: 11px; border-inline: 3px solid currentColor; }
+.cut-demo-transcript { margin-top: .75rem; border-top: 1px solid var(--demo-border); padding-top: 1rem; font-size: 1rem; color: var(--demo-copy); }
+.cut-demo a { color: var(--demo-accent); }
+@media (max-width: 720px) {
+  .cut-demo { grid-template-columns: minmax(0, 1fr); gap: 1.75rem; }
+  .cut-demo-wave { gap: 1px; }
+}
+.cut-demo{max-width:none;padding-inline:0;border-block:1px solid var(--ac-edge);grid-template-columns:minmax(0,.82fr) minmax(0,1.18fr)}
+.cut-demo-copy em{font-weight:450;font-family:Georgia,serif;color:#f6b38c}.cut-demo-console{background:#181a1b;border:1px solid #424344;padding:clamp(.75rem,1.7vw,1.4rem);box-shadow:0 18px 65px #0004}
+.demo-commands{display:grid;margin-top:1.6rem;max-width:22rem}.demo-commands button{display:flex;align-items:center;justify-content:space-between;text-align:left;background:transparent;color:#edece5;border-bottom:1px solid #464944;border-radius:0;padding:.85rem .4rem}.demo-commands button span{font: .74rem monospace;color:#a6ada3}.demo-commands button[aria-pressed=true] span,.demo-commands button:hover{color:#f6b38c}
+.cut-demo-head{padding-bottom:.75rem}.demo-matte{height:clamp(180px,22vw,330px);display:grid;place-items:center;background:#0b0d0f;border-radius:5px;overflow:hidden}
+.demo-frame{width:min(100%,1000px);max-height:100%;height:100%;position:relative;overflow:hidden;isolation:isolate}.demo-frame[data-portrait=true]{width:auto;aspect-ratio:9/16}
+.demo-scenery{position:absolute;inset:0;z-index:-1;background:linear-gradient(#7b504c,#d18b6b 40%,#eca979 76%,#794d47);transform-origin:65% 50%}
+.demo-scenery i{position:absolute;width:22%;aspect-ratio:1;left:62%;top:16%;border-radius:50%;background:#ffe2a3;box-shadow:0 0 34px #ffd59c77}
+.demo-scenery b,.demo-scenery span{position:absolute;inset:35% -3% 0;background:linear-gradient(150deg,#a97867,#554852);clip-path:polygon(0 40%,15% 59%,39% 17%,51% 48%,68% 29%,83% 44%,100% 7%,100% 100%,0 100%)}
+.demo-scenery span{inset:54% -3% -1%;background:linear-gradient(135deg,#4e494b,#272e36 65%);clip-path:polygon(0 0,27% 53%,39% 42%,53% 66%,78% 28%,100% 13%,100% 100%,0 100%)}
+.demo-subtitle{position:absolute;bottom:12%;left:50%;transform:translateX(-50%);width:max-content;max-width:92%;text-align:center;font-size:clamp(.8rem,1.2vw,1.2rem);font-weight:600;background:#151417cf;color:#fff7e9;padding:.22rem .52rem;border-radius:3px}
+.cut-demo-wave{height:2.6rem;margin:.75rem 0 .2rem}.cut-demo-wave i.heard{background:#efb68a}.demo-scrub{display:flex;align-items:center;gap:.7rem;color:#b3b8b1;font:.75rem monospace}.demo-scrub input{min-width:0;flex:1;accent-color:#f6b38c}
+@media(max-width:720px){.cut-demo{grid-template-columns:minmax(0,1fr)}.demo-commands{max-width:none}}
+.demo-matte{height:auto;aspect-ratio:16/9}.demo-frame[data-portrait=true]{max-width:100%;justify-self:center}

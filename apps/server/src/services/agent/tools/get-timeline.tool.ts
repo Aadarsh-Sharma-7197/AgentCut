@@ -62,6 +62,8 @@ export const getTimelineTool: AgentTool<Record<string, never>, GetTimelineOutput
         name: t.name,
         type: t.type,
         index: t.index,
+        role: t.role,
+        enabled: t.enabled,
         muted: t.muted,
         hidden: t.hidden,
         clipCount: t.clips.length,

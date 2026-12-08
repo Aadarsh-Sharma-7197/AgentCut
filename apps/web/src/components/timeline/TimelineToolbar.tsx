@@ -1,15 +1,12 @@
 import React, { useState, useRef, useEffect } from "react";
 import type { TrackType } from "@agentcut/shared";
-import { formatTimeCode, MIN_ZOOM, MAX_ZOOM, ZOOM_STEP } from "../../utils/timelineCalculations";
+import { MIN_ZOOM, MAX_ZOOM, ZOOM_STEP } from "../../utils/timelineCalculations";
 
 export type SaveStatus = "idle" | "saving" | "saved" | "error";
 
 interface TimelineToolbarProps {
   frameRate: number;
-  currentTime: number;
   zoom: number;
-  isPlaying?: boolean;
-  onTogglePlay?: () => void;
   saveStatus?: SaveStatus;
   saveError?: string | null;
   canUndo?: boolean;
@@ -20,6 +17,7 @@ interface TimelineToolbarProps {
   onSplit?: () => void;
   canDelete?: boolean;
   onDelete?: () => void;
+  onDuplicate: () => void;
   onAddTrack?: (type: TrackType) => void;
   onOpenExport?: () => void;
   isAgentOpen?: boolean;
@@ -31,10 +29,7 @@ interface TimelineToolbarProps {
 
 export const TimelineToolbar: React.FC<TimelineToolbarProps> = ({
   frameRate,
-  currentTime,
   zoom,
-  isPlaying = false,
-  onTogglePlay,
   saveStatus = "idle",
   saveError,
   canUndo = false,
@@ -45,6 +40,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = ({
   onSplit,
   canDelete = false,
   onDelete,
+  onDuplicate,
   onAddTrack,
   onOpenExport,
   isAgentOpen = false,
@@ -104,23 +100,12 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = ({
       </div>
 
       <div className="timeline-toolbar-center">
-        <button
-          className={`play-pause-btn ${isPlaying ? "playing" : ""}`}
-          onClick={onTogglePlay}
-          title={isPlaying ? "Pause playback (Shortcut: Space)" : "Play timeline (Shortcut: Space)"}
-        >
-          {isPlaying ? "⏸ Pause" : "▶ Play"}
-        </button>
-        <div className="playhead-time-display" title="Current Playhead Position">
-          <span className="playhead-time-label">Time</span>
-          <span>{formatTimeCode(currentTime)}</span>
-        </div>
         {isAgentExecuting && (
           <span
             className="timeline-agent-executing-badge"
             title="Agent plan execution is active. Manual editing is locked."
           >
-            ⚡ Executing Plan...
+            Applying edits…
           </span>
         )}
         <button
@@ -159,12 +144,13 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = ({
             isAgentExecuting
               ? "Timeline editing is locked while agent plan executes"
               : canSplit
-              ? `Split selected clip at ${formatTimeCode(currentTime)} (Shortcut: S)`
+              ? "Split selected clip at the playhead (Shortcut: S)"
               : "Select a clip and place playhead inside it to split"
           }
         >
           ✂ Split
         </button>
+        <button className="duplicate-btn" onClick={onDuplicate} disabled={!canDelete || isAgentExecuting} title="Append a copy of the selected clip at the end of this track">Duplicate</button>
         <button
           className="delete-btn"
           onClick={onDelete}
@@ -177,7 +163,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = ({
               : "Select a clip to delete"
           }
         >
-          🗑️ Delete
+          Delete
         </button>
       </div>
 
@@ -195,7 +181,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = ({
               }
               onClick={() => !isAgentExecuting && setShowAddMenu((prev) => !prev)}
             >
-              ＋ Add Track ▾
+              + Track
             </button>
             {showAddMenu && (
               <div className="add-track-menu">
@@ -207,7 +193,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = ({
                     setShowAddMenu(false);
                   }}
                 >
-                  <span className="menu-icon">🎥</span>
+                  <span className="menu-icon">V</span>
                   <div className="menu-text">
                     <span className="menu-title">Video Track</span>
                     <span className="menu-sub">Video footage & visuals</span>
@@ -221,7 +207,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = ({
                     setShowAddMenu(false);
                   }}
                 >
-                  <span className="menu-icon">🔊</span>
+                  <span className="menu-icon">A</span>
                   <div className="menu-text">
                     <span className="menu-title">Audio Track</span>
                     <span className="menu-sub">Music, voiceover & SFX</span>
@@ -235,7 +221,7 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = ({
                     setShowAddMenu(false);
                   }}
                 >
-                  <span className="menu-icon">💬</span>
+                  <span className="menu-icon">T</span>
                   <div className="menu-text">
                     <span className="menu-title">Caption Track</span>
                     <span className="menu-sub">Subtitles & text</span>
@@ -255,13 +241,13 @@ export const TimelineToolbar: React.FC<TimelineToolbarProps> = ({
           >
             −
           </button>
-          <div
+          <button type="button"
             className="zoom-label"
             title="Click to reset zoom to 100%"
             onClick={onResetZoom}
           >
             {Math.round(zoom * 100)}%
-          </div>
+          </button>
           <button
             className="zoom-btn"
             title="Zoom In"

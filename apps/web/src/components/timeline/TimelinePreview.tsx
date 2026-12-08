@@ -4,6 +4,8 @@ import {
   findActiveVideoClipAtTime,
   findNextVideoClipAfterTime
 } from "@agentcut/shared";
+import { LayeredMonitor } from "./LayeredMonitor";
+import { FloatingCaptionPreview } from "./FloatingCaptionPreview";
 import { getMediaStreamUrl } from "../../api/media";
 import { formatTimeCode } from "../../utils/timelineCalculations";
 
@@ -74,6 +76,9 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
     return findActiveVideoClipAtTime(timeline, currentTime);
   }, [timeline, currentTime]);
 
+  const layered = timeline?.tracks.some(track => track.role === "broll" && track.enabled && track.clips.length > 0);
+  const dialogueTimeline = useMemo(() => timeline && layered ? {...timeline, tracks: timeline.tracks.filter(t => t.role !== "broll")} : timeline, [timeline, layered]);
+  const dialogue = dialogueTimeline && findActiveVideoClipAtTime(dialogueTimeline, currentTime);
   activeClipRef.current = activeClip;
 
   const currentAsset = useMemo(() => {
@@ -83,7 +88,7 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
 
   // Synchronize video element position when timeline currentTime changes while NOT driving playback
   useEffect(() => {
-    if (isPlaybackDrivingRef.current) {
+    if (layered || isPlaybackDrivingRef.current) {
       return;
     }
 
@@ -147,11 +152,11 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
         pendingLoadListenerRef.current = null;
       }
     };
-  }, [activeClip, projectId]);
+  }, [activeClip, projectId, layered]);
 
   // Continuous playback loop using requestAnimationFrame for smooth 60fps playhead motion
   useEffect(() => {
-    if (!isPlaying) {
+    if (!isPlaying || layered) {
       isPlaybackDrivingRef.current = false;
       if (animFrameRef.current) {
         cancelAnimationFrame(animFrameRef.current);
@@ -285,11 +290,17 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
       }
       isPlaybackDrivingRef.current = false;
     };
-  }, [isPlaying, onSeek, onTogglePlay, projectId, timeline]);
+  }, [isPlaying, onSeek, onTogglePlay, projectId, timeline, layered]);
 
   const handleRewindToStart = () => {
     onSeek(0);
   };
+  const cuts = useMemo(() => Array.from(new Set((timeline?.tracks ?? [])
+    .filter(track => track.enabled !== false)
+    .flatMap(track => track.clips.flatMap(clip => [clip.timelineStart, clip.timelineStart + clip.sourceEnd - clip.sourceStart]))))
+    .sort((a, b) => a - b), [timeline]);
+  const previousCut = cuts.filter(time => time < currentTime - 0.001).pop();
+  const nextCut = cuts.find(time => time > currentTime + 0.001);
 
   return (
     <div className="video-player-container timeline-preview-container">
@@ -299,7 +310,7 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
             {activeClip ? (
               activeClip.clip.name || currentAsset?.originalName || "Timeline Preview"
             ) : (
-              <span style={{ color: "var(--text-muted)" }}>Timeline Preview (Gap)</span>
+              <span style={{ color: "var(--text-muted)" }}>Sequence</span>
             )}
           </span>
           {activeClip && (
@@ -313,6 +324,8 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
 
         {/* Transport controls in preview header */}
         <div className="preview-transport-row">
+          <button className="btn btn-secondary preview-control-btn" aria-label="Previous edit point" title="Previous edit point" disabled={previousCut === undefined} onClick={() => previousCut !== undefined && onSeek(previousCut)}>‹</button>
+          <button className="btn btn-secondary preview-control-btn" aria-label="Next edit point" title="Next edit point" disabled={nextCut === undefined} onClick={() => nextCut !== undefined && onSeek(nextCut)}>›</button>
           <button
             className="btn btn-secondary preview-control-btn"
             onClick={handleRewindToStart}
@@ -327,8 +340,15 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
           >
             {isPlaying ? "⏸ Pause" : "▶ Play"}
           </button>
+          {[-1, 1].map(direction => <button key={direction} className="btn btn-secondary preview-control-btn"
+            aria-label={direction < 0 ? "Previous frame" : "Next frame"}
+            disabled={direction < 0 ? currentTime <= 0 : currentTime >= totalDuration}
+            onClick={() => {
+              if (isPlaying) onTogglePlay();
+              onSeek(Math.min(totalDuration,Math.max(0,(Math.round(currentTime * frameRate) + direction) / frameRate)));
+            }}>{direction < 0 ? "−1f" : "+1f"}</button>)}
           <div className="preview-time-badge">
-            <span style={{ color: "#38bdf8", fontWeight: 700 }}>
+            <span style={{ color: "var(--ac-accent)", fontWeight: 700 }}>
               {formatTimeCode(currentTime)}
             </span>
             <span style={{ color: "var(--text-muted)", margin: "0 0.25rem" }}>/</span>
@@ -353,18 +373,19 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
       )}
 
       <div className="video-player-wrapper preview-screen-wrapper">
-        {isLoading && (
+        {isLoading && !layered && (
           <div className="preview-spinner-overlay">
             <div className="spinner"></div>
           </div>
         )}
 
         {/* Video Element for Active Clip */}
-        <video
+        {layered && timeline ? <LayeredMonitor projectId={projectId} timeline={timeline} time={currentTime} playing={isPlaying}
+          duration={totalDuration} onSeek={onSeek} onEnd={onTogglePlay}/> : <video
           ref={videoRef}
           playsInline
           preload="auto"
-          style={{ display: activeClip ? "block" : "none" }}
+          style={{ filter: timeline?.settings.monochrome ? "grayscale(1)" : undefined, display: activeClip ? "block" : "none" }}
           onWaiting={() => setIsLoading(true)}
           onCanPlay={() => setIsLoading(false)}
           onPlaying={() => setIsLoading(false)}
@@ -372,18 +393,20 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
             setIsLoading(false);
             setPlaybackError("Failed to stream video footage at current position.");
           }}
-        />
+        />}
+
+        {timeline?.settings.floatingCaptions && <FloatingCaptionPreview projectId={projectId} timeline={timeline} time={currentTime} video={dialogue?.clip}/>}
 
         {/* Empty Gap State when Playhead is in a gap or timeline has no video */}
         {!activeClip && (
           <div className="timeline-preview-gap">
-            <div className="gap-icon">🎞️</div>
-            <div className="gap-title">Timeline Gap</div>
+            <span className="monitor-frame" aria-hidden="true">▷</span>
+            <div className="gap-title">No picture at playhead</div>
             <div className="gap-subtitle">
               Playhead is at {formatTimeCode(currentTime)} (no video clip on active tracks)
             </div>
             <div className="gap-hint">
-              Click on a clip in the timeline or press Start (⏮) to position preview
+              Select a video clip to preview it.
             </div>
           </div>
         )}

@@ -229,6 +229,13 @@ async function runTests() {
   });
 
   const baseUrl = `http://localhost:${serverPort}`;
+  const testEmail = crypto.randomUUID() + "@example.invalid";
+  let sessionCookie = "";
+  const fetch = (url: string, options: RequestInit = {}) => {
+    const headers = new Headers(options.headers);
+    if (sessionCookie) headers.set("cookie",sessionCookie);
+    return globalThis.fetch(url,{...options,headers});
+  };
   let passed = 0;
   let failed = 0;
 
@@ -306,6 +313,13 @@ async function runTests() {
     // 2. Project Creation & Setup
     // ----------------------------------------------------
     console.log("\n[Test 2] Create Test Projects");
+    const signup = await fetch(baseUrl + "/api/auth/signup", {
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({name:"Verification",email:testEmail,password:crypto.randomUUID()})
+    });
+    if (!signup.ok) throw new Error("Could not create the verification account.");
+    const verificationOwner = (await signup.json()).data.id;
+    sessionCookie = signup.headers.get("set-cookie")!.split(";")[0];
     const createProjectRes = await fetch(`${baseUrl}/api/projects`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -513,7 +527,7 @@ async function runTests() {
       const getNonexistentProjTl = await fetch(`${baseUrl}/api/projects/${fakeProjectId}/timeline`);
       assert(getNonexistentProjTl.status === 404, "GET timeline on nonexistent project returns 404");
       const getNonexistentJson = (await getNonexistentProjTl.json()) as { error?: string };
-      assert(getNonexistentJson.error === "Project not found.", "Error specifies project not found");
+      assert(getNonexistentJson.error === "Project not found in your studio.", "Error specifies project not found");
 
       const putNonexistentProjTl = await fetch(`${baseUrl}/api/projects/${fakeProjectId}/timeline`, {
         method: "PUT",
@@ -3135,6 +3149,7 @@ frame=    3 fps=0.0 q=-0.0 Lsize=N/A time=00:00:03.04 bitrate=N/A
       const intelProjId = new ObjectId().toHexString();
       await projectsCol.insertOne({
         _id: new ObjectId(intelProjId),
+        ownerId: verificationOwner,
         name: "Media Intelligence Test Project",
         createdAt: new Date(),
         updatedAt: new Date()
@@ -4839,7 +4854,7 @@ frame=    3 fps=0.0 q=-0.0 Lsize=N/A time=00:00:03.04 bitrate=N/A
       assert(validConfig.timeoutMs === 15000, "GeminiConfig timeoutMs initialized");
 
       const defaultConfig = getGeminiConfig({ apiKey: "test-mock-gemini-api-key-12345" });
-      assert(defaultConfig.model === "gemini-3.8-flash", "GeminiConfig default model is gemini-3.8-flash");
+      assert(defaultConfig.model === (process.env.GEMINI_MODEL?.trim() || "gemini-3.8-flash"), "GeminiConfig resolves the configured or default model");
 
       // 44.2: Missing API key handling
       let missingKeyCaught = false;
@@ -5100,13 +5115,8 @@ frame=    3 fps=0.0 q=-0.0 Lsize=N/A time=00:00:03.04 bitrate=N/A
       };
       const shortTimeoutConfig = { ...validConfig, timeoutMs: 1000 };
       const timeoutProvider = new GeminiPlanProvider(shortTimeoutConfig, geminiTestRegistry, mockTimeoutClient);
-      let timeoutCaught = false;
-      try {
-        await timeoutProvider.generateStep(dummyContext);
-      } catch (err) {
-        timeoutCaught = err instanceof AgentTimeoutError;
-      }
-      assert(timeoutCaught, "Provider timeout throws AgentTimeoutError");
+      const timeoutDecision = await timeoutProvider.generateStep(dummyContext);
+      assert(timeoutDecision.type === "fail" && timeoutDecision.error.includes("deadline"), "Provider timeout reports a retryable deadline failure");
 
       // 44.13: Provider unavailable / network failures
       const mockNetworkErrorClient: GeminiClientLike = {
@@ -5119,7 +5129,7 @@ frame=    3 fps=0.0 q=-0.0 Lsize=N/A time=00:00:03.04 bitrate=N/A
       const networkProvider = new GeminiPlanProvider(validConfig, geminiTestRegistry, mockNetworkErrorClient);
       const networkDecision = await networkProvider.generateStep(dummyContext);
       assert(networkDecision.type === "fail", "Network connection failure returns 'fail' decision");
-      assert(networkDecision.error.includes("currently unavailable"), "Sanitized network unavailable error returned");
+      assert(networkDecision.error.includes("temporarily unavailable"), "Sanitized network unavailable error returned");
 
       // 44.14: Prompt construction
       const promptObj = buildGeminiPrompt(dummyContext, geminiTestRegistry);
@@ -5675,6 +5685,15 @@ frame=    3 fps=0.0 q=-0.0 Lsize=N/A time=00:00:03.04 bitrate=N/A
 
       // 45.6: Structured Editing Plan Validation
       console.log("  - 45.6: Verifying structural, boundary, and database plan validation...");
+      const framePosition = 1 / 30;
+      const cutaway = {type:"add_broll_overlay", assetId:"cutaway", description:"Cover this cut",
+        timeRange:{anchor:"playhead", timelineStart:0, sourceStart:0, sourceEnd:1}};
+      const anchored = validateEditingPlan({summary:"Cover this cut", operations:[cutaway]}, projAId, "frame-test", framePosition);
+      assert(anchored.operations[0].timeRange?.timelineStart === framePosition, "B-roll uses the captured frame even when the model rounds down");
+      const absolute = validateEditingPlan({summary:"Cover at two seconds", operations:[{...cutaway,
+        timeRange:{...cutaway.timeRange, anchor:"absolute", timelineStart:2}}]}, projAId, "absolute-test", framePosition);
+      assert(absolute.operations[0].timeRange?.timelineStart === 2, "Explicit placement takes precedence over the captured playhead");
+
       // Structural validation failures
       let nullPlanErr = false;
       try {
@@ -6971,6 +6990,8 @@ frame=    3 fps=0.0 q=-0.0 Lsize=N/A time=00:00:03.04 bitrate=N/A
     console.error("Test caught fatal error:", err);
     failed++;
   } finally {
+    if (sessionCookie) await fetch(baseUrl + "/api/auth/signout",{method:"POST"});
+    await getDB().collection("accounts").deleteOne({email:testEmail});
     server!.close();
     await closeDB();
     process.exit(failed > 0 ? 1 : 0);

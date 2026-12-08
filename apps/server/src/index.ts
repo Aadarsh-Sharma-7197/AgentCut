@@ -11,9 +11,10 @@ dotenv.config({ path: path.resolve(__dirname, "../.env") });
 dotenv.config({ path: path.resolve(process.cwd(), "apps/server/.env") });
 
 import express, { Request, Response, NextFunction } from "express";
-import cors from "cors";
+import { authRouter, initAccounts, readSession, requireAccount } from "./routes/auth.routes.js";
 import { AGENTCUT_VERSION, type HealthStatus } from "@agentcut/shared";
 import { connectDB } from "./config/db.js";
+import { initUploadIndexes } from "./routes/upload.routes.js";
 import { initMediaIndexes } from "./services/media.service.js";
 import { initTimelineIndexes } from "./services/timeline.service.js";
 import { initRenderJobIndexes } from "./services/render-job.service.js";
@@ -42,8 +43,23 @@ import { projectRouter } from "./routes/project.routes.js";
 const app = express();
 const port = process.env.PORT || 3001;
 
-app.use(cors());
-app.use(express.json());
+app.disable("x-powered-by");
+app.use("/api", (req,res,next) => {
+  res.set("Cache-Control","private, no-store");
+  const origin = req.get("origin");
+  const allowedOrigin = process.env.APP_ORIGIN;
+  if (!["GET","HEAD","OPTIONS"].includes(req.method) && (req.get("sec-fetch-site") === "cross-site" ||
+      (origin && origin !== (allowedOrigin || req.protocol + "://" + req.get("host"))))) {
+    res.status(403).json({error:"Open AgentCut to perform this action."}); return;
+  }
+  next();
+});
+const normalJson = express.json();
+const timelineSavePath = /^\/api\/projects\/[a-f0-9]{24}\/timeline\/?$/i;
+app.use((req,res,next) => {
+  if (req.method === "PUT" && timelineSavePath.test(req.path)) return next();
+  normalJson(req,res,next);
+});
 
 // Health Check Endpoint
 app.get("/health", (_req: Request, res: Response) => {
@@ -59,7 +75,11 @@ app.get("/health", (_req: Request, res: Response) => {
 });
 
 // Project Management API Routes
-app.use("/api/projects", projectRouter);
+app.use("/api/auth", authRouter);
+app.use("/api/projects", readSession, requireAccount, express.json({limit:"8mb"}), projectRouter);
+const web = path.resolve(__dirname, "../../web/dist");
+app.use(express.static(web));
+app.get(["/", "/studio", "/signin", "/signup"], (_req,res) => res.sendFile(path.join(web, "index.html")));
 
 // 404 Handler
 app.use((_req: Request, res: Response) => {
@@ -69,6 +89,7 @@ app.use((_req: Request, res: Response) => {
 // Centralized Error Handler
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   const errorObj = err as { status?: number; statusCode?: number; message?: string };
+  if (errorObj?.status === 413) { res.status(413).json({error:"This save exceeds the request size limit."}); return; }
   if (errorObj && (errorObj.status === 400 || errorObj.statusCode === 400)) {
     res.status(400).json({ error: "Malformed request payload." });
     return;
@@ -80,7 +101,9 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 export async function startServer() {
   try {
     await connectDB();
+    await initAccounts();
     await initMediaIndexes();
+    await initUploadIndexes();
     await initTimelineIndexes();
     await initRenderJobIndexes();
     await initAudioExtractionIndexes();
