@@ -20,3 +20,11 @@
 .effect-tile[data-effect=monochrome]:is(:hover,:focus-within) i{animation:effect-gray 2s ease-in-out infinite alternate}}
 @keyframes effect-zoom{from{transform:scale(1)}to{transform:scale(1.35)}}@keyframes effect-dip{0%,100%{opacity:1}50%{opacity:0}}@keyframes effect-rise{0%{opacity:0;transform:translateY(65%)}30%,100%{opacity:1;transform:none}}@keyframes effect-gray{from{filter:grayscale(0)}to{filter:grayscale(1)}}
 @container(max-width:220px){.effect-grid{grid-template-columns:1fr}}
+
+.clip-effects { padding:16px; border-bottom:1px solid var(--desk-line); }
+.clip-effects h3 { margin:0; font-size:1rem; font-weight:570; }
+.clip-effects p { margin:4px 0 12px; font-size:.78rem; color:var(--desk-muted); overflow-wrap:anywhere; }
+.clip-effects label { display:grid; grid-template-columns:1fr auto; align-items:center; gap:3px; margin-top:9px; font-size:.78rem; }
+.clip-effects output { color:var(--desk-muted); font-variant-numeric:tabular-nums; }
+.clip-effects input { grid-column:1/-1; width:100%; accent-color:var(--ac-accent); }
+.clip-effects button { background:#29312a; border:1px solid #454e45; border-radius:5px; padding:5px 9px; margin:9px 6px 0 0; color:var(--ac-ink); cursor:pointer; }

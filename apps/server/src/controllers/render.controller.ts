@@ -13,7 +13,13 @@ import { validateServerRenderPlan } from "../services/render-plan.service.js";
 import { RenderValidationError } from "../services/render-job.service.js";
 import { resolveExportFilePath } from "../config/storage.js";
 
-export async function validateRenderPlanHandler(req: Request, res: Response): Promise<void> {
+import { loadCaptionSources, MissingTranscriptError } from "../services/caption-sources.js";
+import { buildCaptionSrt, buildCaptionVtt } from "../services/render-captions.js";
+
+export const validateRenderPlanHandler = (req: Request, res: Response) => handleRenderPlan(req, res);
+export const downloadCaptionHandler = (format: "srt" | "vtt") => (req: Request, res: Response) => handleRenderPlan(req, res, format);
+
+async function handleRenderPlan(req: Request, res: Response, format?: "srt" | "vtt"): Promise<void> {
   const { projectId } = req.params;
 
   if (typeof projectId !== "string" || !ObjectId.isValid(projectId)) {
@@ -48,6 +54,22 @@ export async function validateRenderPlanHandler(req: Request, res: Response): Pr
 
     const validation = await validateServerRenderPlan(projectId, plan);
 
+    if (format) {
+      if (!validation.valid || !validation.resolvedPlan) {
+        res.status(422).json({ error: validation.errors.join(" ") || "Timeline is unavailable for export." });
+        return;
+      }
+      const { clips, transcripts } = await loadCaptionSources(projectId, validation.resolvedPlan);
+      const serialize = format === "vtt" ? buildCaptionVtt : buildCaptionSrt;
+      const captions = serialize(clips, transcripts, plan.captionEdits);
+      if (!captions) {
+        res.status(422).json({ error: "No transcribed speech falls within the exported clips." });
+        return;
+      }
+      res.attachment(`captions.${format}`).type(format === "vtt" ? "text/vtt" : "text/plain").send(captions);
+      return;
+    }
+
     res.status(200).json({
       data: {
         plan,
@@ -59,6 +81,10 @@ export async function validateRenderPlanHandler(req: Request, res: Response): Pr
       }
     });
   } catch (err) {
+    if (err instanceof MissingTranscriptError) {
+      res.status(422).json({ error: err.message });
+      return;
+    }
     console.error("[RenderController] validateRenderPlan error:", err);
     res.status(500).json({ error: "Failed to validate render plan." });
   }
@@ -131,7 +157,12 @@ export async function listRenderJobsHandler(req: Request, res: Response): Promis
   }
 
   try {
-    const jobs = await renderJobService.getRenderJobsByProject(projectId);
+    const limit = req.query.limit === undefined ? 0 : Number(req.query.limit);
+    if (req.query.limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 50)) {
+      res.status(400).json({ error: "Choose a render history limit between 1 and 50." });
+      return;
+    }
+    const jobs = await renderJobService.getRenderJobsByProject(projectId, limit);
     res.status(200).json({ data: jobs });
   } catch (err) {
     console.error("[RenderController] listRenderJobs error:", err);

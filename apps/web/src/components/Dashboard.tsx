@@ -1,7 +1,8 @@
 import React from "react";
 import type { Project } from "@agentcut/shared";
 import { ProjectCard } from "./ProjectCard";
-import { FilmRibbon } from "./FilmRibbon";
+import { ArrowUpDown, Clapperboard, Plus, Search } from "lucide-react";
+import { Button, Input } from "./ui/controls";
 
 interface DashboardProps {
   projects: Project[];
@@ -24,17 +25,23 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onRename,
   onDeleteProject
 }) => {
+  const [query,setQuery]=React.useState("");
+  const [order,setOrder]=React.useState("recent");
+  const visible=React.useMemo(()=>projects.filter(p=>p.name.toLowerCase().includes(query.trim().toLowerCase()))
+    .sort((a,b)=>order==="name"?a.name.localeCompare(b.name):Date.parse(b.updatedAt)-Date.parse(a.updatedAt)),[projects,query,order]);
   return (
     <div>
       <div className="studio-intro">
         <div>
           <h1 className="section-title">Your projects</h1>
-        <button className="btn btn-primary" onClick={onNewProject}>
-          + New project
-        </button>
         </div>
-        <div className="studio-ribbon" aria-hidden="true"><FilmRibbon /></div>
+        <Button onClick={onNewProject}><Plus size={17}/>New project</Button>
       </div>
+      {projects.length>0 && <div className="library-toolbar">
+        <label className="library-search"><Search size={16}/><Input type="search" aria-label="Search projects" placeholder="Search projects…" value={query} onChange={e=>setQuery(e.target.value)}/></label>
+        <label className="library-sort"><ArrowUpDown size={14}/><select aria-label="Sort projects" value={order} onChange={e=>setOrder(e.target.value)}>
+          <option value="recent">Recently edited</option><option value="name">Project name</option></select></label>
+      </div>}
 
       {error && (
         <div className="error-banner">
@@ -54,6 +61,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       ) : projects.length === 0 && !error ? (
         <div className="empty-state">
+          <Clapperboard size={32} aria-hidden="true"/>
           <h3 className="empty-title">No projects yet</h3>
           <p className="empty-desc">
             Create a project to import footage and start your first edit.
@@ -61,7 +69,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       ) : (
         <div className="project-grid">
-          {projects.map((project) => (
+          {!visible.length && !!query && <p role="status">No projects match “{query}”.</p>}
+          {visible.map((project) => (
             <ProjectCard
               key={project.id}
               project={project}

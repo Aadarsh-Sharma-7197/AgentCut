@@ -7,8 +7,10 @@
     "build": "tsc",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
+    "render-worker": "node dist/render-worker.js",
     "typecheck": "tsc --noEmit",
     "test": "tsx src/test-verification.ts",
+    "test:export": "npm run build -w @agentcut/shared && npm run build && node tests/export-acceptance.mjs",
     "clean": "node -e \"try { fs.rmSync('dist', { recursive: true, force: true }) } catch (e) {}\""
   },
   "dependencies": {

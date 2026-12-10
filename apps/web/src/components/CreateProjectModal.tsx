@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useRef } from "react";
+import { StudioDialog } from "./ui/dialog";
+import { Button, Input } from "./ui/controls";
+import React, { useState, useEffect } from "react";
 
 interface CreateProjectModalProps {
   isOpen: boolean;
@@ -14,14 +16,12 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [name, setName] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (isOpen) {
       setName("");
       setValidationError(null);
       setIsSubmitting(false);
-      setTimeout(() => inputRef.current?.focus(), 50);
     }
   }, [isOpen]);
 
@@ -56,23 +56,18 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <h2 className="modal-title">Create New Project</h2>
-        </div>
+    <StudioDialog title="Create project" locked={isSubmitting} onClose={onClose}>
         <form onSubmit={handleSubmit}>
           <div className="modal-body">
             <div className="form-group">
               <label htmlFor="projectName" className="form-label">
                 Project Name
               </label>
-              <input
+              <Input
                 id="projectName"
-                ref={inputRef}
                 type="text"
-                className="form-input"
-                placeholder="e.g. Vacation Highlights, Product Demo"
+
+                placeholder="e.g. Studio interview"
                 value={name}
                 onChange={(e) => {
                   setName(e.target.value);
@@ -87,25 +82,24 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
             </div>
           </div>
           <div className="modal-footer">
-            <button
+            <Button
               type="button"
-              className="btn btn-secondary"
+              variant="outline"
               onClick={onClose}
               disabled={isSubmitting}
             >
               Cancel
-            </button>
-            <button
+            </Button>
+            <Button
               type="submit"
-              className="btn btn-primary"
+
               disabled={isSubmitting}
             >
               {isSubmitting ? "Creating..." : "Create Project"}
-            </button>
+            </Button>
           </div>
         </form>
-      </div>
-    </div>
+    </StudioDialog>
   );
 };
 

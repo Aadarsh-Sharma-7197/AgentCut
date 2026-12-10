@@ -1,0 +1,45 @@
+:root {
+  color-scheme:light; --bg-primary:#f7fafc; --bg-secondary:#f0f5f8; --bg-card:#fff; --bg-card-hover:#edf6f9;
+  --border-color:#d5dfe6; --border-light:#bfcbd5; --text-primary:#162131; --text-secondary:#445366; --text-muted:#586a7d;
+  --accent-primary:#056f97; --accent-hover:#065577; --accent-gradient:#056f97; --success:#17704b; --danger:#ab294c;
+}
+body{background:#f8fbfc;color:var(--text-primary)}
+.app-container,.app-container:has(.edit-room){color-scheme:light;background:#f7fafc;color:var(--ac-ink);--bg-primary:#f7fafc;--bg-secondary:#f0f5f8;--bg-card:#fff;--bg-card-hover:#edf6f9;--border-color:#d5dfe6;--text-secondary:#445366}
+.app-container .app-header,.app-container:has(.edit-room) .app-header{background:#fffffff5;border-color:var(--ac-edge)}
+.app-header .brand-icon{background:#f575b8;color:#fff}.studio-signout{border-color:var(--ac-edge)}
+.studio-intro{background:radial-gradient(ellipse at 75% 120%,#aceee4,transparent 45%),linear-gradient(115deg,#e6fbff,#4fd6f1);border:0;border-radius:20px;padding-inline:clamp(20px,4vw,58px)}
+.studio-intro::after{content:"✦";position:absolute;z-index:-1;right:8%;top:50%;transform:translateY(-50%) rotate(-10deg);font:normal clamp(65px,11vw,175px)/1 Arial;color:#eb66b2;text-shadow:3px 6px #ffffffa0}
+.studio-intro .section-title,.account-form-wrap h1,.account-art p{font-family:var(--display);font-weight:700;letter-spacing:-.03em}
+.project-grid .library-project{background:#fff;box-shadow:0 5px 18px #182d4110}.project-tools .project-open,.rename-project button:first-child{background:#e9f6fa}.project-tools button:hover,.rename-project button:hover{background:#dbeef5;color:#0a3f53}
+.edit-room{--desk-surface:#fff;--desk-field:#f4f7fa;--desk-line:#d5dfe6;--desk-muted:#546578}
+.edit-room .dock-heading.desk-tabs,.edit-room .dock-heading{background:#f5f8fa}.edit-room .desk-tabs button{color:#4d5f70}
+.edit-room .desk-tabs button[aria-pressed=true]{color:#124c67;border-bottom-color:#149ac6}
+.edit-room :is(.import-source,.agent-toggle,.composer-actions select,.prompt-options button,.desk-inspector select,.desk-search,.source-moments button,.caption-editor button,.clip-effects button,.analysis-job button,.source-inspector [role=status] button){background:#f6f9fb;border-color:#cad6df;color:#243747}
+.edit-room :is(.source-row[aria-pressed=true],.source-frame,.agent-command,.upload-progress){background:#e3f6fc;border-color:#a9d9e8;color:#075574}
+.edit-room :is(.source-placement button,.effect-tile,.agent-composer){background:#f4f8fa;border-color:#cbd8df;color:#1b3041}
+.edit-room .source-placement button+button{border-color:#d3dee5}.edit-room .source-placement button:hover,.edit-room .source-inspector button:not(:disabled):hover{background:#dff3fa}
+.edit-room .source-placement small,.edit-room .effect-label small,.edit-room .agent-composer label,.edit-room .desk-index time{color:#406476}
+.edit-room .effect-tile[data-applied=true]{background:#e7f6fa;border-color:#1483a6}.edit-room .effect-library header>div{background:#edf2f6}
+.edit-room .effect-library button[aria-pressed=true]{background:white;color:#184c65}.edit-room .desk-inspector h3,.edit-room .desk-index button,.edit-room .analysis-job{border-color:var(--desk-line)}
+.edit-room .desk-export,.edit-room .btn-generate,.app-container .btn-primary{background:#122234;color:white}
+.edit-room .agent-composer textarea{color:#182534}.edit-room button:disabled{opacity:.6}
+.edit-room .source-inspector .analysis-job[data-status=failed] small{color:#9e2952}.edit-room .source-inspector .analysis-job:is([data-status=processing],[data-status=queued]) small{color:#875417}
+.edit-room .source-frame,.edit-room .agent-emblem,.edit-room .agent-sigil{color:#007ea9}
+.edit-room .empty-monitor,.edit-room .preview-screen-wrapper{background:#121722;color:#f4faff}.edit-room .empty-monitor small{color:#c0d3de}
+.edit-room .track-header,.edit-room .timeline-track,.edit-room .timeline-ruler,.edit-room .timeline-scroll-container{border-color:var(--desk-line)}
+.app-container .btn-secondary{background:#f1f6f8;color:#263747;border-color:#cedae0}
+.ac-account{background:#fcfdff;color:#152632}.ac-account .account-panel{background:linear-gradient(125deg,#fff,#f5fcff)}
+.account-art{color:white;background:linear-gradient(180deg,#12384577,transparent 38%,#091c34b8),url('/editing-suite.webp') center/cover}
+.account-home{background:#fffffff2;color:#143047}.account-form-wrap label,.account-password button{color:#33485a}.account-form-wrap input{background:#fff;color:#172534;border-color:#c5d2da}.account-submit{background:#142333;color:white}.account-submit:hover{background:#254759}.account-error{color:#9a2748}
+.ref-demo{padding:20px 0 56px}.ref-demo .cut-demo{--demo-ink:#162031;--demo-copy:#546273;--demo-accent:#087da2;--demo-base:#fff;--demo-border:#cddde5;--demo-panel:#f5fafc;--demo-gap:#a7dbea;--demo-bars:#8cbccb}
+.ref-demo .cut-demo h2{text-align:left}.ref-demo .cut-demo h2 em{font:inherit;color:#117fa1}.ref-demo .cut-demo-console{background:#f7fafb;border-color:#d4e0e6;box-shadow:0 8px 32px #17324d10}
+.ref-demo .demo-commands button{color:#213849;border-color:#d3dfe5}.ref-demo .demo-commands button span,.ref-demo .demo-scrub{color:#536374}.ref-demo .demo-commands button[aria-pressed=true] span,.ref-demo .demo-commands button:hover{color:#096c8a}.ref-demo .cut-demo-wave i.heard{background:#1581a3}.ref-demo .demo-scrub input{accent-color:#2185a5}
+@media(max-width:760px){.account-art{background:#e5f8fc;color:#132737}}
+@media(prefers-reduced-motion:no-preference){.project-cover,.account-submit,.ref-entry,.ref-nav a{transition:color .2s,background .2s,box-shadow .2s}.ref-nav nav a:hover,.ref-footer a:hover{color:#a12672}.ref-entry:hover{box-shadow:0 2px 12px #e861af55}}
+.edit-room .timeline-clip-video{background:linear-gradient(115deg,#c1ecf7,#e0f7fc);border:1px solid #86c6d8;border-left:4px solid #2080a4}
+.edit-room .timeline-clip-audio{background:linear-gradient(115deg,#c4eee5,#e3f8ee);border:1px solid #96cec0;border-left:4px solid #24836c}
+.edit-room .timeline-clip-caption{background:linear-gradient(115deg,#f4c9e4,#ffe8f5);border:1px solid #e0a7cd;border-left:4px solid #ad438c}
+.edit-room .clip-title{color:#182b39}.edit-room .clip-meta-row{color:#354b59}.edit-room .clip-duration-badge{background:#ffffff81}
+.edit-room .timeline-notice-banner,.app-container .error-banner{color:#902249;background:#fff0f4;border-color:#e8b6c9}
+.edit-room .timeline-clip-selected .clip-title{color:#0e2331}
+

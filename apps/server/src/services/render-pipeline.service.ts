@@ -2,9 +2,9 @@ import { spawn, type ChildProcess } from "child_process";
 import fs from "fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { type RenderJob, type TranscriptData } from "@agentcut/shared";
+import { cutDuration, defaultAudioMix, validAudioMix, musicFades, speechOnTimeline, type SpeechRange, fitClipEffects, validClipEffects, type RenderJob } from "@agentcut/shared";
 import { buildCaptionSrt, buildFloatingCaptions } from "./render-captions.js";
-import { getTranscriptionWithTranscript } from "./transcription.service.js";
+import { loadCaptionSources } from "./caption-sources.js";
 import { type ServerResolvedRenderPlan, type ServerRenderClip } from "./render-plan.service.js";
 import { getFFmpegPath, checkFFmpegAvailable, validateFFmpegSafety } from "../utils/ffmpeg.js";
 import { inspectVideo, type FFprobeMetadata } from "../utils/ffprobe.js";
@@ -34,6 +34,29 @@ export function isJobActive(jobId: string): boolean {
  * Produces MP4 using libx264, yuv420p, and AAC audio.
  * Handles single video track, optional single audio track, trims, source offsets, and gap preservation.
  */
+function clipEffectFilters(clip: ServerRenderClip,width:number,height:number,frameRate:number): string {
+  if (!clip.effects) return "";
+  if (!validClipEffects(clip.effects)) throw new Error("Invalid clip effects.");
+  const {monochrome,fadeIn,fadeOut} = fitClipEffects(clip.effects,clip.duration);
+  const warmth=(clip.effects.warmth ?? 0)*.6, contrast=1+(clip.effects.contrast ?? 0)*.5;
+  const warm=warmth ? `,colorchannelmixer=rr=${1-.607*warmth}:rg=${.769*warmth}:rb=${.189*warmth}:gr=${.349*warmth}:gg=${1-.314*warmth}:gb=${.168*warmth}:br=${.272*warmth}:bg=${.534*warmth}:bb=${1-.869*warmth}` : "";
+  const zoom=clip.effects.zoom ?? 0;
+  const progress=`min(1,on/${Math.max(1,Math.round(clip.duration*frameRate)-1)})`;
+  const motion=zoom ? `,zoompan=z='1+${Math.abs(zoom)*.2}*(${zoom>0?progress:"1-"+progress})':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=${width}x${height}:fps=${frameRate}` : "";
+  const vignette=clip.effects.vignette ? `,vignette=angle=${clip.effects.vignette*Math.PI/4}` : "";
+  return motion + vignette + warm + (contrast!==1 ? `,eq=contrast=${contrast}` : "") + (monochrome ? `,hue=s=${1-monochrome}` : "") +
+    (fadeIn ? `,fade=t=in:st=0:d=${fadeIn.toFixed(6)}` : "") +
+    (fadeOut ? `,fade=t=out:st=${(clip.duration-fadeOut).toFixed(6)}:d=${fadeOut.toFixed(6)}` : "");
+}
+
+// A balanced expression keeps the cost of looking up a speech interval logarithmic.
+function duckExpression(ranges:SpeechRange[], from=0, to=ranges.length):string {
+  if (from >= to) return "1";
+  const mid=Math.floor((from+to)/2), r=ranges[mid];
+  const envelope=`0.25+0.75*min(1,max(max(${r.start}-t,t-${r.end}),0)/0.12)`;
+  return `if(lt(t,${r.start-.12}),${duckExpression(ranges,from,mid)},if(gt(t,${r.end+.12}),${duckExpression(ranges,mid+1,to)},${envelope}))`;
+}
+
 export function buildFFmpegRenderArgs(
   plan: ServerResolvedRenderPlan,
   tmpOutputPath: string,
@@ -87,9 +110,31 @@ export function buildFFmpegRenderArgs(
     filterChains.push(
       `[${inputIdx}:v]trim=start=${clip.sourceStart.toFixed(4)}:end=${clip.sourceEnd.toFixed(4)},` +
       `setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
-      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${frameRate}${pushIn}${fades}${plan.output.monochrome ? ",hue=s=0" : ""}${clipLabel}`
+      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${frameRate}${pushIn}${fades}${clipEffectFilters(clip,width,height,frameRate)}${plan.output.monochrome ? ",hue=s=0" : ""}${clipLabel}`
     );
-    vLabels.push(clipLabel);
+    const next=sortedVideoClips[i+1];
+    const kind=next?.effects?.transition;
+    const seconds=next && next.trackId===clip.trackId ? Math.min(next.effects?.transitionSeconds ?? .4,cutDuration(clip,next)) : 0;
+    const incomingKind=clip.effects?.transition;
+    const previous=sortedVideoClips[i-1];
+    const entry=previous?.trackId===clip.trackId ? Math.min(clip.effects?.transitionSeconds ?? .4,cutDuration(previous,clip)) : 0;
+    let shot=clipLabel;
+    if (entry && (incomingKind==="dipBlack" || incomingKind==="dipWhite")) {
+      filterChains.push(`${shot}fade=t=in:d=${entry/2}:color=${incomingKind==="dipWhite"?"white":"black"}[entry${i}]`);
+      shot=`[entry${i}]`;
+    }
+    if (seconds && next && kind && kind!=="cut") {
+      if (kind==="dipBlack" || kind==="dipWhite") {
+        filterChains.push(`${shot}fade=t=out:st=${clip.duration-seconds/2}:d=${seconds/2}:color=${kind==="dipWhite"?"white":"black"}[join${i}]`);
+      } else {
+        const input=fileIndexMap.get(next.resolvedFilePath)!;
+        const effect=kind==="slide"?"slideleft":kind==="wipe"?"wipeleft":"fade";
+        filterChains.push(`[${input}:v]trim=start=${next.sourceStart-seconds}:end=${next.sourceStart},setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${frameRate}${clipEffectFilters({...next,effects:next.effects && {...next.effects,zoom:0,fadeIn:0,fadeOut:0}},width,height,frameRate)}${plan.output.monochrome?",hue=s=0":""},tpad=stop_mode=clone:stop_duration=1,format=yuv444p[handle${i}]`);
+        filterChains.push(`${shot}format=yuv444p[tail${i}];[tail${i}][handle${i}]xfade=transition=${effect}:duration=${seconds}:offset=${clip.duration-seconds},trim=duration=${clip.duration},format=yuv420p[join${i}]`);
+      }
+      shot=`[join${i}]`;
+    }
+    vLabels.push(shot);
     vCurrentTime = clip.timelineEnd;
   }
 
@@ -111,7 +156,9 @@ export function buildFFmpegRenderArgs(
   }
 
   // 2. Build audio filter chains & gaps
-  const sortedAudioClips = [...plan.audioClips].sort((a, b) => a.timelineStart - b.timelineStart);
+  const musicTracks = new Set(plan.tracks.filter(t=>t.role === "music").map(t=>t.trackId));
+  const beds = plan.audioClips.filter(c=>musicTracks.has(c.trackId));
+  const sortedAudioClips = plan.audioClips.filter(c=>!musicTracks.has(c.trackId)).sort((a, b) => a.timelineStart - b.timelineStart);
 
   if (sortedAudioClips.length > 0) {
     // Mode A: Dedicated audio track clips present
@@ -192,13 +239,34 @@ export function buildFFmpegRenderArgs(
     }
   }
 
+  const mix = plan.audioMix ?? defaultAudioMix;
+  if (!validAudioMix(mix)) throw new Error("Invalid audio mix.");
+  let sound = "[outa]";
+  if (mix.dialogue !== 1) {
+    filterChains.push(`[outa]volume=${mix.dialogue}[dialogue]`);
+    sound = "[dialogue]";
+  }
+  if (beds.length) {
+    const labels = beds.map((clip,i) => {
+      const {fadeIn,fadeOut}=musicFades(mix,clip.duration);
+      const fades = (fadeIn ? `,afade=t=in:d=${fadeIn}` : "") +
+        (fadeOut ? `,afade=t=out:st=${clip.duration-fadeOut}:d=${fadeOut}` : "");
+      filterChains.push(`[${fileIndexMap.get(clip.resolvedFilePath)}:a]atrim=start=${clip.sourceStart}:end=${clip.sourceEnd},`+
+        `asetpts=PTS-STARTPTS,aformat=sample_rates=44100:channel_layouts=stereo${fades},adelay=${Math.round(clip.timelineStart*1000)}:all=1[m${i}]`);
+      return `[m${i}]`;
+    });
+    const speech = speechOnTimeline(mix,sortedAudioClips.length ? sortedAudioClips : sortedVideoClips.filter(c=>c.hasAudio));
+    filterChains.push(`${labels.join("")}amix=inputs=${beds.length}:normalize=0,volume='${mix.music}*(${duckExpression(speech)})':eval=frame[music]`);
+    filterChains.push(`${sound}[music]amix=inputs=2:duration=first:normalize=0[mixed]`);
+    sound="[mixed]";
+  }
   let picture = "[outv]";
   for (const [i, clip] of overlays.entries()) {
     const input = fileIndexMap.get(clip.resolvedFilePath)!;
     filterChains.push(
       `[${input}:v]trim=start=${clip.sourceStart}:end=${clip.sourceEnd},setpts=PTS-STARTPTS,` +
       `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,` +
-      `setsar=1,fps=${frameRate}${plan.output.monochrome ? ",hue=s=0" : ""},setpts=PTS+${clip.timelineStart}/TB[cutaway${i}]`
+      `setsar=1,fps=${frameRate}${clipEffectFilters(clip,width,height,frameRate)}${plan.output.monochrome ? ",hue=s=0" : ""},setpts=PTS+${clip.timelineStart}/TB[cutaway${i}]`
     );
     filterChains.push(`${picture}[cutaway${i}]overlay=eof_action=pass:repeatlast=0:enable='gte(t,${clip.timelineStart})*lt(t,${clip.timelineEnd})'[layer${i}]`);
     picture = `[layer${i}]`;
@@ -218,7 +286,7 @@ export function buildFFmpegRenderArgs(
     "-map",
     animationFile ? "[captioned]" : picture,
     "-map",
-    "[outa]",
+    sound,
     ...(captions ? ["-map", `${uniqueFilePaths.length}:s:0`, "-c:s", "mov_text", "-disposition:s:0", "default"] : []),
     "-c:v",
     "libx264",
@@ -375,7 +443,7 @@ export function registerPipelineShutdownHooks(): void {
  * 5. Atomic rename to final output file & metadata recording
  * 6. Clean failure handling & temp file cleanup
  */
-export async function executeRenderJob(jobId: string): Promise<RenderJob | null> {
+export async function executeRenderJob(jobId: string, workerId?:string): Promise<RenderJob | null> {
   // Prevent duplicate concurrent execution of the same job
   if (activeJobs.has(jobId)) {
     console.warn(`[RenderPipeline] Job ${jobId} is already active. Ignoring duplicate execution request.`);
@@ -391,6 +459,7 @@ export async function executeRenderJob(jobId: string): Promise<RenderJob | null>
   if (job.status === "completed" || job.status === "failed" || job.status === "canceled") {
     return null;
   }
+  if (!workerId || job.workerId!==workerId || job.status!=="validating") return null;
 
   const { projectId, plan } = job;
   const tmpFileName = `render_${jobId}.tmp.mp4`;
@@ -461,21 +530,23 @@ export async function executeRenderJob(jobId: string): Promise<RenderJob | null>
   let animation = "";
   const animationFile = randomUUID() + ".ass";
   const renderDir = path.dirname(tmpFilePath);
+  const graphFile = path.join(renderDir,randomUUID()+".ffgraph");
+  let graph = "";
   try {
     if (plan.output.includeCaptions === true || plan.output.floatingCaptions === true) {
-      const clips = plan.audioClips.length ? plan.audioClips : validation.resolvedPlan.videoClips.filter(clip => clip.hasAudio && !plan.tracks.some(t => t.trackId === clip.trackId && t.role === "broll"));
-      const transcripts = new Map<string, TranscriptData>();
-      for (const id of new Set(clips.map(clip => clip.assetId))) {
-        const result = await getTranscriptionWithTranscript(projectId, id);
-        if (!result?.transcript) throw new Error("Transcribe each dialogue source in Media bin before exporting captions.");
-        transcripts.set(id, result.transcript);
-      }
-      if (plan.output.includeCaptions) subtitles = buildCaptionSrt(clips, transcripts, plan.captionEdits);
-      if (plan.output.floatingCaptions) animation = buildFloatingCaptions(clips, transcripts, plan.settings.width, plan.settings.height, plan.captionEdits);
+      const { clips, transcripts } = await loadCaptionSources(projectId, validation.resolvedPlan);
+      const edits = plan.captionEdits ?? [];
+      if (plan.output.includeCaptions) subtitles = buildCaptionSrt(clips, transcripts, edits);
+      if (plan.output.floatingCaptions) animation = buildFloatingCaptions(clips, transcripts, plan.settings.width, plan.settings.height, edits, plan.captionStyle ?? undefined, plan.captionStyleRanges ?? []);
       if (!subtitles && !animation) throw new Error("No transcribed speech falls within the exported clips.");
     }
     args = buildFFmpegRenderArgs(validation.resolvedPlan, tmpFilePath, !!subtitles, animation ? animationFile : undefined);
     validateFFmpegSafety(args);
+    const graphIndex=args.indexOf("-filter_complex");
+    if (graphIndex >= 0 && args[graphIndex+1].length > 8000) {
+      graph = args[graphIndex+1];
+      args.splice(graphIndex,2,"-filter_complex_script",graphFile);
+    }
   } catch (argErr) {
     activeJobs.delete(jobId);
     return renderJobService.updateRenderJobStatus(jobId, "failed", {
@@ -496,6 +567,7 @@ export async function executeRenderJob(jobId: string): Promise<RenderJob | null>
     let proc: ChildProcess;
 
     try {
+      if (graph) fs.writeFileSync(graphFile,graph,{flag:"wx"});
       if (animation) fs.writeFileSync(path.join(renderDir,animationFile),animation,{flag:"wx"});
       proc = spawn(ffmpegBinary, args, { shell: false, cwd:renderDir });
       active.process = proc;
@@ -630,6 +702,7 @@ export async function executeRenderJob(jobId: string): Promise<RenderJob | null>
       resolve(updated);
     });
   }).finally(async () => {
+    if (graph) await fs.promises.rm(graphFile,{force:true});
     if (animation) await fs.promises.rm(path.join(renderDir,animationFile), {force:true});
   });
 }

@@ -55,7 +55,7 @@ export async function validateServerRenderPlan(
     );
   }
 
-  const enabledAudioTracks = plan.tracks.filter((t) => t.enabled && t.type === "audio");
+  const enabledAudioTracks = plan.tracks.filter((t) => t.enabled && t.type === "audio" && t.role !== "music");
   if (enabledAudioTracks.length > 1) {
     errors.push(
       `Rendering currently supports at most one enabled audio track. Found ${enabledAudioTracks.length} enabled audio track(s).`

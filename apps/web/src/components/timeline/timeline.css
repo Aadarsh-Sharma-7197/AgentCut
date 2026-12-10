@@ -1521,3 +1521,12 @@
   border-radius: 4px;
 }
 
+.recent-exports { display: grid; gap: 4px; }
+.recent-exports h4 { margin: 0 0 4px; }
+.recent-exports > button {
+  display: flex; justify-content: space-between; gap: 12px;
+  padding: 8px 10px; color: inherit; background: transparent;
+  border: 1px solid var(--desk-line, #7776); border-radius: 6px;
+  font: inherit; text-align: left; cursor: pointer;
+}
+.recent-exports > button:hover { background: var(--desk-field, #8882); }

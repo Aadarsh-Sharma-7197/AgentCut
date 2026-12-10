@@ -36,7 +36,9 @@ export const GEMINI_AGENT_DECISION_SCHEMA = {
         },
         params: {
           type: "OBJECT",
-          description: "Key-value parameters for the tool."
+          description: "Tool arguments. search_speech requires query, the phrase to find.",
+          properties: {query:{type:"STRING"}, assetId:{type:"STRING"}, limit:{type:"INTEGER"}},
+          additionalProperties:true
         }
       }
     },
@@ -98,7 +100,18 @@ export const GEMINI_AGENT_DECISION_SCHEMA = {
                       timelineEnd: { type: "NUMBER" }
                     }
                   },
-                  params: { type: "OBJECT" },
+                  params: { type: "OBJECT", properties: {
+                    dialogue:{type:"NUMBER"}, music:{type:"NUMBER"}, duck:{type:"BOOLEAN"},
+                    monochrome:{type:"NUMBER"}, fadeIn:{type:"NUMBER"}, fadeOut:{type:"NUMBER"},
+                    zoom:{type:"NUMBER"},vignette:{type:"NUMBER"},contrast:{type:"NUMBER"},warmth:{type:"NUMBER"},transition:{type:"STRING"},transitionSeconds:{type:"NUMBER"},
+                    captionStyle: {type:"OBJECT", required:["font","entrance"], properties:{
+                      font:{type:"STRING",enum:["Arial","Georgia","Verdana","unchanged"],description:"The requested font, or unchanged if unspecified."},
+                      entrance:{type:"STRING",enum:["none","rise","pop","unchanged"],description:"The requested entrance animation, independent of look. Use unchanged if unspecified."},
+                      look:{type:"STRING",enum:["clean","rise","pop","highlight"]},color:{type:"STRING"},accent:{type:"STRING"},size:{type:"NUMBER"},position:{type:"NUMBER"},duration:{type:"INTEGER"},outline:{type:"NUMBER"},background:{type:"BOOLEAN"}}},
+                    segmentId: {type:"INTEGER"}, captionText: {type:"STRING"},
+                    edge: {type:"STRING"}, targetTime: {type:"NUMBER"}, splitTime: {type:"NUMBER"},
+                    newTimelineStart: {type:"NUMBER"}, newTrackId: {type:"STRING"}
+                  }, additionalProperties:true },
                   evidence: {
                     type: "ARRAY",
                     items: {
@@ -341,6 +354,17 @@ export function validateGeminiDecision(
             throw new AgentValidationError(
               `Model-generated editing plan cannot self-assign status '${String(suppliedStatus)}'. Only 'proposed' status is allowed.`
             );
+          }
+        }
+        const operations = (planObj.editingPlan as Record<string,unknown>)?.operations;
+        if (Array.isArray(operations)) {
+          for (const op of operations) {
+            const style = op?.params?.captionStyle;
+            if (!style || typeof style !== "object" || Array.isArray(style)) continue;
+            for (const key of ["font","entrance"]) {
+              if (style[key] === "unchanged") delete style[key];
+            }
+            if (!Object.keys(style).length) delete op.params.captionStyle;
           }
         }
         validatedEditingPlan = validateEditingPlan(planObj.editingPlan, context?.projectId, context?.requestId, context?.editor?.playhead);

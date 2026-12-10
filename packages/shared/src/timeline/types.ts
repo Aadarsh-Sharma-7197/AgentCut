@@ -1,14 +1,19 @@
 export type TrackType = "video" | "audio" | "caption";
 
 export interface CaptionEdit {
+  speaker?:string;
   assetId: string;
   segmentId: number;
+  style?: Partial<import('./caption-style.js').CaptionStyle>;
   text?: string;
   start?: number;
   end?: number;
 }
 
 export interface TimelineSettings {
+  audioMix?: import("./audio-mix.js").AudioMix;
+  captionStyleRanges?: import('./caption-style.js').CaptionStyleRange[];
+  captionStyle?: Partial<import('./caption-style.js').CaptionStyle>;
   captionEdits?: CaptionEdit[];
   monochrome?: boolean;
   dipToBlack?: boolean;
@@ -19,7 +24,22 @@ export interface TimelineSettings {
   height?: number;   // Canvas height in pixels (e.g. 1080)
 }
 
+export type CutTransition = "cut" | "dissolve" | "wipe" | "slide" | "dipBlack" | "dipWhite";
+
+export interface ClipEffects {
+  vignette?: number;
+  zoom?: number; // Negative values pull out, positive values push in.
+  warmth?: number;
+  contrast?: number;
+  transition?: CutTransition;
+  transitionSeconds?: number;
+  monochrome: number; // Strength from 0 to 1
+  fadeIn: number;     // Seconds from black
+  fadeOut: number;    // Seconds to black
+}
+
 export interface Clip {
+  effects?: ClipEffects;
   id: string;             // Stable unique clip ID
   assetId: string;        // Reference to imported media asset ID
   trackId: string;        // ID of the track containing this clip
@@ -30,7 +50,7 @@ export interface Clip {
 }
 
 export interface Track {
-  role?: "broll";
+  role?: "broll" | "music";
   id: string;             // Stable unique track ID
   name: string;           // Track label (e.g. "Video 1", "Audio 1", "Captions")
   type: TrackType;        // "video" | "audio" | "caption"

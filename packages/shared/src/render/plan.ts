@@ -67,6 +67,7 @@ export function createRenderPlanFromTimeline(
 
       const renderClip: RenderClip = {
         clipId: clip.id,
+        ...(clip.effects && {effects:{...clip.effects}}),
         assetId: clip.assetId,
         trackId: track.id,
         trackType: track.type,
@@ -109,6 +110,9 @@ export function createRenderPlanFromTimeline(
   return {
     projectId: timeline.projectId,
     timelineId: timeline.id,
+    audioMix: timeline.settings.audioMix,
+    captionStyleRanges:timeline.settings.captionStyleRanges,
+    captionStyle: timeline.settings.captionStyle,
     captionEdits: timeline.settings.captionEdits,
     settings: {
       width,

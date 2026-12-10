@@ -1,3 +1,6 @@
+import { validAudioMix } from "./audio-mix.js";
+import { validClipEffects } from "./clip-effects.js";
+import { validStyleRange, validStylePatch } from "./caption-style.js";
 import { validCaptionEdit } from "./captions.js";
 import type { Timeline, Track, Clip, TrackType } from "./types.js";
 import type { MediaAsset } from "../index.js";
@@ -35,6 +38,9 @@ export function validateClip(
   const errors: ValidationError[] = [];
   const prefix = options?.pathPrefix || `clip[${clip.id || "unknown"}]`;
 
+  if (clip.effects !== undefined && (!validClipEffects(clip.effects) || (options?.track && options.track.type !== "video"))) {
+    errors.push({path:prefix+".effects", message:"Invalid video clip effects."});
+  }
   if (!clip.id || typeof clip.id !== "string" || clip.id.trim() === "") {
     errors.push({ path: `${prefix}.id`, message: "Clip ID must be a non-empty string." });
   }
@@ -143,8 +149,8 @@ export function validateTrack(
     errors.push({ path: `${prefix}.name`, message: "Track name must be a non-empty string." });
   }
 
-  if (track.role !== undefined && (track.role !== "broll" || track.type !== "video")) {
-    errors.push({path: `${prefix}.role`, message: "Only video tracks can have the B-roll role."});
+  if (track.role !== undefined && !(track.role === "broll" && track.type === "video" || track.role === "music" && track.type === "audio")) {
+    errors.push({path: `${prefix}.role`, message: "Music requires an audio track and B-roll requires a video track."});
   }
   if (!VALID_TRACK_TYPES.includes(track.type)) {
     errors.push({
@@ -223,6 +229,13 @@ export function validateTimeline(
     }
   }
 
+  if (timeline.settings?.audioMix !== undefined && !validAudioMix(timeline.settings.audioMix)) {
+    errors.push({path:"timeline.settings.audioMix",message:"Invalid audio mix."});
+  }
+  if (timeline.settings?.captionStyle !== undefined && !validStylePatch(timeline.settings.captionStyle))
+    errors.push({path:"timeline.settings.captionStyle", message:"Invalid caption style."});
+  const ranges=timeline.settings?.captionStyleRanges;
+  if (ranges !== undefined && (!Array.isArray(ranges) || !ranges.every(validStyleRange))) errors.push({path:'timeline.settings.captionStyleRanges',message:'Invalid caption style range.'});
   const edits = timeline.settings?.captionEdits;
   if (edits !== undefined && (!Array.isArray(edits) || !edits.every(validCaptionEdit))) {
     errors.push({path:"timeline.settings.captionEdits", message:"Invalid caption edits."});

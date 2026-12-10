@@ -6,6 +6,7 @@ import path from "node:path";
 import { getDB } from "../config/db.js";
 import { getMaxUploadSizeBytes, resolveStoredFilePath, SUPPORTED_EXTENSIONS } from "../config/storage.js";
 import { inspectVideo } from "../utils/ffprobe.js";
+import { prepareTimelineMedia } from "../services/picture-clip.js";
 import { getMediaAssetById } from "../services/media.service.js";
 import { toMediaAssetDTO, type MediaAssetDocument } from "../models/media.model.js";
 
@@ -60,7 +61,7 @@ uploadRouter.post<Scope>("/:id/finish",async(req,res,next)=>{
     if(existing){res.json({data:existing.asset});return;}
     const upload=await uploads().findOne({_id:id,projectId,expires:{$gt:new Date()}});
     if(!upload){res.status(404).json({error:"Upload expired. Reselect the recording."});return;}
-    const storedFileName=randomUUID()+path.extname(upload.name).toLowerCase();
+    let storedFileName=randomUUID()+path.extname(upload.name).toLowerCase();
     staged=resolveStoredFilePath(projectId,storedFileName);
     const file=await fs.open(staged,"wx");
     try {
@@ -71,10 +72,11 @@ uploadRouter.post<Scope>("/:id/finish",async(req,res,next)=>{
       }
     }finally{await file.close();}
     let info;
-    try{info=await inspectVideo(staged);}catch{res.status(400).json({error:"Could not read a video stream from this recording."});return;}
+    const originalPath=staged;
+    try{staged=await prepareTimelineMedia(staged);storedFileName=path.basename(staged);info=await inspectVideo(staged,true);}catch{res.status(400).json({error:"Could not read this media file."});return;}
     const doc=await getDB().collection<MediaAssetDocument>("media_assets").findOneAndUpdate(
       {_id:new ObjectId(id.slice(0,24)),projectId},{$setOnInsert:{
-        originalName:upload.name,storedFileName,fileSize:upload.size,mimeType:upload.mime,
+        originalName:upload.name,storedFileName,fileSize:info.fileSize || upload.size,mimeType:originalPath===staged ? upload.mime : "video/mp4",
         duration:info.duration,width:info.width,height:info.height,frameRate:info.frameRate,videoCodec:info.videoCodec,audioCodec:info.audioCodec,format:info.format,createdAt:new Date()
       }},{upsert:true,returnDocument:"after"});
     if(!doc)throw Error("Media registration failed.");

@@ -89,8 +89,8 @@ export async function getRenderJobApi(
 /**
  * Lists all render jobs for a project.
  */
-export async function listRenderJobsApi(projectId: string): Promise<RenderJob[]> {
-  const res = await fetch(`${API_PREFIX}/api/projects/${projectId}/render/jobs`);
+export async function listRenderJobsApi(projectId: string, limit?: number): Promise<RenderJob[]> {
+  const res = await fetch(`${API_PREFIX}/api/projects/${projectId}/render/jobs${limit ? "?limit=" + limit : ""}`);
   const json: ApiResponse<RenderJob[]> = await res.json().catch(() => ({}));
 
   if (!res.ok) {

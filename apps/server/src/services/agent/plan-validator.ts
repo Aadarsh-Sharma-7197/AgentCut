@@ -1,3 +1,4 @@
+import { transitions, validStylePatch } from "@agentcut/shared";
 import crypto from "crypto";
 import type {
   AgentEditingPlan,
@@ -119,7 +120,7 @@ export function validateEditingPlan(
 
       const sourceStart = validateTimestamp(tr.sourceStart, "timeRange.sourceStart");
       const sourceEnd = validateTimestamp(tr.sourceEnd, "timeRange.sourceEnd");
-      if (tr.anchor === "playhead" && (type !== "add_broll_overlay" || playhead === undefined)) {
+      if (tr.anchor === "playhead" && ((type !== "add_broll_overlay" && type !== "add_music_bed") || playhead === undefined)) {
         throw new AgentValidationError("This operation needs a captured B-roll placement.");
       }
       const timelineStart = tr.anchor === "playhead" ? playhead : validateTimestamp(tr.timelineStart, "timeRange.timelineStart");
@@ -145,6 +146,37 @@ export function validateEditingPlan(
         : {};
 
     // Operation-specific required field validations
+    if (type === "add_music_bed" && (!assetId || timeRange?.sourceStart === undefined || timeRange.sourceEnd === undefined || timeRange.timelineStart === undefined)) {
+      throw new AgentValidationError("Music placement needs a source asset, in and out points, and a timeline start.");
+    }
+    if (type === "set_audio_mix" && (!Object.keys(params).length || Object.entries(params).some(([key,value]) =>
+      key === "duck" ? typeof value !== "boolean" : !["dialogue","music","fadeIn","fadeOut"].includes(key) ||
+        typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > (key.startsWith("fade") ? 10 : 1)))) {
+      throw new AgentValidationError("Specify valid dialogue/music levels, fades or ducking.");
+    }
+    if (type === "set_clip_effects") {
+      const names = ["monochrome","contrast","warmth","vignette","zoom","transition","transitionSeconds","fadeIn","fadeOut"] as const;
+      if (!clipId || !names.some(key => params[key] !== undefined) || Object.keys(params).some(key => !names.some(name => name === key))) {
+        throw new AgentValidationError("Choose a video clip and specify its strength or fade duration.");
+      }
+      for (const name of names) {
+        const value = params[name];
+        if (name==="transition") {
+          if(value!==undefined && (typeof value!=="string" || !Object.hasOwn(transitions,value))) throw new AgentValidationError("Unknown cut transition.");
+          continue;
+        }
+        if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value) || value < (name==="zoom"?-1:0) || value > (name.startsWith("fade") ? 10 : name==="transitionSeconds" ? 2 : 1))) {
+          throw new AgentValidationError("Clip effect value is outside the supported range.");
+        }
+      }
+    }
+    if ((type === "edit_caption" || type === "add_floating_captions") && params.captionStyle !== undefined && !validStylePatch(params.captionStyle))
+      throw new AgentValidationError("Invalid caption style settings.");
+    if (type === "edit_caption" && (!assetId || typeof params.segmentId !== "number" || !Number.isInteger(params.segmentId) ||
+        params.segmentId < 0 || (params.captionText !== undefined && (typeof params.captionText !== "string" || !params.captionText.trim() || params.captionText.length > 2000)) ||
+        (params.captionStyle === undefined && params.captionText === undefined && timeRange?.sourceStart === undefined && timeRange?.sourceEnd === undefined))) {
+      throw new AgentValidationError("Caption edits need a source, a transcript segment ID and replacement text or a source time.");
+    }
     if (type === "add_broll_overlay" && (!assetId || timeRange?.sourceStart === undefined ||
         timeRange.sourceEnd === undefined || timeRange.timelineStart === undefined)) {
       throw new AgentValidationError("A B-roll overlay requires assetId, sourceStart, sourceEnd and timelineStart.");

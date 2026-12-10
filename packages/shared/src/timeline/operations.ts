@@ -18,7 +18,7 @@ export interface CreateTimelineParams {
 }
 
 export interface CreateTrackInput {
-  role?: "broll";
+  role?: "broll" | "music";
   id?: string;
   name: string;
   type: TrackType;
@@ -39,7 +39,20 @@ export function addBrollOverlay(timeline: Timeline, input: Omit<CreateClipInput,
   return addClip(base, {...input, trackId: target.id}, options);
 }
 
+export function addMusicBed(timeline:Timeline, input:Omit<CreateClipInput,"trackId">, options?:ValidateTimelineOptions):Timeline {
+  const track=timeline.tracks.find(t=>t.role==="music");
+  if (track && !track.enabled) throw new Error("Enable the music track before adding a bed.");
+  const base=track ? timeline : addTrack(timeline,{name:"Music",type:"audio",role:"music"});
+  const target=track ?? base.tracks[base.tracks.length-1];
+  const end=input.timelineStart+input.sourceEnd-input.sourceStart;
+  if (target.clips.some(c=>c.timelineStart<end && input.timelineStart<c.timelineStart+c.sourceEnd-c.sourceStart)) {
+    throw new Error("Move the playhead past the existing music or shorten the bed first.");
+  }
+  return addClip(base,{...input,trackId:target.id},options);
+}
+
 export interface CreateClipInput {
+  effects?: Clip["effects"];
   id?: string;
   assetId: string;
   trackId: string;
@@ -416,6 +429,7 @@ export function addClip(
     sourceStart: input.sourceStart,
     sourceEnd: input.sourceEnd,
     timelineStart: input.timelineStart,
+    ...(input.effects && {effects:{...input.effects}}),
     name: input.name
   };
 
@@ -719,6 +733,7 @@ export function splitClipWithResult(
     trackId: foundClip.trackId,
     timelineStart: foundClip.timelineStart,
     sourceStart: foundClip.sourceStart,
+    ...(foundClip.effects && {effects:{...foundClip.effects,fadeOut:0}}),
     sourceEnd: sourceSplit
   };
 
@@ -728,6 +743,7 @@ export function splitClipWithResult(
     assetId: foundClip.assetId,
     trackId: foundClip.trackId,
     timelineStart: splitTimelineTime,
+    ...(foundClip.effects && {effects:{...foundClip.effects,fadeIn:0,...(foundClip.effects.transition && {transition:'cut' as const})}}),
     sourceStart: sourceSplit,
     sourceEnd: foundClip.sourceEnd
   };

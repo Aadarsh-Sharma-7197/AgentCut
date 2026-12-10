@@ -5,6 +5,23 @@ import type {
   Clip,
   MediaAsset
 } from "@agentcut/shared";
+import { validStylePatch } from "@agentcut/shared";
+
+function captionChanges(op: ProposedOperation): string {
+  const changes: string[] = [];
+  if (typeof op.params.captionText === "string") changes.push(op.params.captionText);
+  const style = op.params.captionStyle;
+  if (validStylePatch(style)) {
+    for (const [key, value] of Object.entries(style)) {
+      const unit = key === "duration" ? " ms" : ["outline", "position", "size"].includes(key) ? "%" : "";
+      changes.push(`${key} · ${value}${unit}`);
+    }
+  }
+  const range = op.timeRange;
+  if (range?.sourceStart !== undefined) changes.push(`Source in · ${range.sourceStart}s`);
+  if (range?.sourceEnd !== undefined) changes.push(`Source out · ${range.sourceEnd}s`);
+  return changes.join("  /  ") || "Enable captions from the transcript.";
+}
 
 export interface OperationDiffSummary {
   opId: string;
@@ -313,12 +330,25 @@ export function deriveOperationDiff(
       };
     }
 
+    case "add_music_bed":
+    case "set_audio_mix":
+      return {opId:op.id,typeLabel:op.type==="add_music_bed" ? "Add music bed" : "Audio mix",targetTrackName:"Audio",
+        rawType:op.type,description:op.description,deltaSummary:op.description,warnings};
+    case "set_clip_effects":
+      return {opId:op.id,typeLabel:"Clip effects",targetTrackName:trackName,targetClipName:clipName,rawType:op.type,description:op.description,
+        deltaSummary:Object.entries(op.params).map(([key,value]) => key === "monochrome" ? `Black & white ${Number(value)*100}%` :
+          ["warmth","contrast","zoom","vignette"].includes(key) ? `${key} ${Math.round(Number(value)*100)}%` : key==="transition" ? `Incoming cut: ${value}` :
+          `${key==="transitionSeconds"?"Transition duration":key === "fadeIn" ? "Fade from black" : "Fade to black"} ${value}s`).join(" · "),warnings};
+    case "edit_caption":
+      return {opId:op.id,typeLabel:"Edit caption",targetTrackName:"Captions",rawType:op.type,description:`Source cue ${op.params.segmentId}`,
+        deltaSummary:captionChanges(op),warnings};
     case "add_broll_overlay":
       return {opId:op.id,typeLabel:"B-roll overlay",targetTrackName:"B-roll",rawType:op.type,description:op.description,
         deltaSummary:`Cover the picture at ${op.timeRange?.timelineStart}s and retain the original audio.`,warnings};
     case "add_floating_captions":
-      return {opId:op.id,typeLabel:"Floating captions",targetTrackName:"Sequence",rawType:op.type,description:op.description,
-        deltaSummary:"Animate transcribed dialogue in the exported video.",warnings};
+      return {opId:op.id,typeLabel:"Floating captions",targetTrackName:"Sequence",rawType:op.type,
+        description:op.timeRange?.timelineEnd !== undefined ? `Timeline ${op.timeRange.timelineStart ?? 0}s to ${op.timeRange.timelineEnd}s` : "Sequence captions",
+        deltaSummary:captionChanges(op),warnings};
     case "delete_clip": {
       if (!clip) {
         warnings.push(`Target clip '${op.clipId || "unknown"}' not found on current timeline.`);

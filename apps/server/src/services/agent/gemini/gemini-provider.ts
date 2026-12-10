@@ -41,6 +41,10 @@ export class GeminiPlanProvider implements AgentPlanProvider {
 
   public async generateStep(context: AgentExecutionContext): Promise<AgentStepDecision> {
     context.checkCancellation();
+    if (context.toolCallCount === 0 && this.toolRegistry.hasTool("get_timeline") &&
+        /\b(?:repeat(?:ed|s)?|duplicat(?:e|ed|es))\b/i.test(context.prompt)) {
+      return {type:"tool_call", toolName:"get_timeline", params:{}};
+    }
 
     const { systemInstruction, userContent } = buildGeminiPrompt(
       context,

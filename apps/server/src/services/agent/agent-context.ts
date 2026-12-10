@@ -23,7 +23,11 @@ export interface EditorSnapshot {
   revision: number;
   selectedSource: {id: string; name: string; duration: number} | null;
   selectedClipId: string | null;
+  selectedClipRange?: {timelineStart:number;timelineEnd:number};
   analysis?: Record<string,string>;
+  captionStyle?: import('@agentcut/shared').TimelineSettings['captionStyle'];
+  selectedCaptionId?:number;
+  captionCues?: {segmentId:number; start:number; end:number; text:string; wordTiming:boolean; style?:import('@agentcut/shared').CaptionEdit['style']}[];
   underlyingShot: {id: string; assetId: string; end: number} | null;
   mediaBin: {id: string; name: string; duration: number}[];
   clarification?: {instruction: string; question: string};

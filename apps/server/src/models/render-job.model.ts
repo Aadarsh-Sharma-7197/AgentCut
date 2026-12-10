@@ -13,6 +13,9 @@ export interface RenderJobDocument {
   timelineId: string;
   status: RenderJobStatus;
   progress: number;
+  workerId?:string;
+  claimedAt?:Date;
+  heartbeatAt?:Date;
   plan: RenderPlan;
   outputMetadata?: RenderOutputMetadata;
   error?: string;

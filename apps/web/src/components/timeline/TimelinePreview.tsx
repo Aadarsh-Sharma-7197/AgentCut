@@ -1,3 +1,4 @@
+import { clipPictureFilter } from "./clipPictureFilter";
 import React, { useRef, useEffect, useState, useMemo } from "react";
 import type { Timeline, MediaAsset, ActiveVideoClip } from "@agentcut/shared";
 import {
@@ -76,7 +77,7 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
     return findActiveVideoClipAtTime(timeline, currentTime);
   }, [timeline, currentTime]);
 
-  const layered = timeline?.tracks.some(track => track.role === "broll" && track.enabled && track.clips.length > 0);
+  const layered = timeline?.tracks.some(t=>t.enabled && t.clips.some(c=>c.effects?.zoom || c.effects?.vignette)) || timeline?.tracks.some(t=>t.enabled && !t.role && t.clips.some(c=>c.effects?.transition && c.effects.transition!=="cut")) || !!timeline?.settings.audioMix || timeline?.tracks.some(track => (track.role === "broll" || track.role === "music") && track.enabled && track.clips.length > 0);
   const dialogueTimeline = useMemo(() => timeline && layered ? {...timeline, tracks: timeline.tracks.filter(t => t.role !== "broll")} : timeline, [timeline, layered]);
   const dialogue = dialogueTimeline && findActiveVideoClipAtTime(dialogueTimeline, currentTime);
   activeClipRef.current = activeClip;
@@ -385,7 +386,7 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
           ref={videoRef}
           playsInline
           preload="auto"
-          style={{ filter: timeline?.settings.monochrome ? "grayscale(1)" : undefined, display: activeClip ? "block" : "none" }}
+          style={{ filter: clipPictureFilter(activeClip?.clip,currentTime,timeline?.settings.monochrome), display: activeClip ? "block" : "none" }}
           onWaiting={() => setIsLoading(true)}
           onCanPlay={() => setIsLoading(false)}
           onPlaying={() => setIsLoading(false)}

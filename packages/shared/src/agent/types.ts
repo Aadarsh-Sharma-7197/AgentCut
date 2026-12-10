@@ -50,6 +50,10 @@ export type ProposedOperationType =
   | "trim_clip"
   | "move_clip"
   | "delete_clip"
+  | "add_music_bed"
+  | "set_audio_mix"
+  | "set_clip_effects"
+  | "edit_caption"
   | "add_broll_overlay"
   | "add_floating_captions";
 
@@ -59,6 +63,10 @@ export const SUPPORTED_PROPOSED_OPERATIONS = [
   "trim_clip",
   "move_clip",
   "delete_clip",
+  "add_music_bed",
+  "set_audio_mix",
+  "set_clip_effects",
+  "edit_caption",
   "add_broll_overlay",
   "add_floating_captions"
 ] as const;
@@ -166,6 +174,7 @@ export interface EditorSelection {
   revision: number;
   sourceId?: string;
   clipId?: string;
+  captionSegmentId?:number;
   visibleSourceIds: string[];
 }
 

@@ -351,6 +351,7 @@ async function runTranscription(
 
       // Execute worker transcription
       const workerRes: WorkerTranscribeResult = await executeWorkerTranscription({
+        audioDuration,
         audioPath: audioWavPath,
         modelName: params.modelName,
         languageHint: params.languageHint,

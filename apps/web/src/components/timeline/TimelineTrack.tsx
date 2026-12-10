@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
-import type { Track, Clip } from "@agentcut/shared";
+import { cutDuration, type Track, type Clip } from "@agentcut/shared";
 import { TimelineClip } from "./TimelineClip";
 import { pixelsToTime } from "../../utils/timelineCalculations";
 
@@ -19,6 +19,7 @@ interface TimelineTrackProps {
   isFirstTrack?: boolean;
   isLastTrack?: boolean;
   onSeek: (seconds: number) => void;
+  onCut?: (clip:Clip,duration?:number)=>void;
   onSelectClip: (clipId: string) => void;
   onDeselect: () => void;
   onClipDragStart: (clip: Clip, e: React.PointerEvent<HTMLDivElement>) => void;
@@ -43,7 +44,7 @@ export const TimelineTrack: React.FC<TimelineTrackProps> = ({
   isFirstTrack = false,
   isLastTrack = false,
   onSeek,
-  onSelectClip,
+  onCut,onSelectClip,
   onDeselect,
   onClipDragStart,
   onClipTrimStart,
@@ -51,6 +52,10 @@ export const TimelineTrack: React.FC<TimelineTrackProps> = ({
   onMoveTrack,
   onDeleteTrack
 }) => {
+  const neighbors=React.useMemo(()=>{
+    const sorted=track.clips.slice().sort((a,b)=>a.timelineStart-b.timelineStart);
+    return new Map(sorted.map((clip,i)=>[clip.id,sorted[i-1]]));
+  },[track.clips]);
   const [isRenaming, setIsRenaming] = useState(false);
   const [nameInput, setNameInput] = useState(track.name);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -264,6 +269,8 @@ export const TimelineTrack: React.FC<TimelineTrackProps> = ({
                 dragTimelineStart={isDragging ? draggedTimelineStart : undefined}
                 isTrimming={isTrimming}
                 trimPreviewClip={isTrimming ? trimPreviewClip : undefined}
+                onCut={track.type==="video" && !track.role && cutDuration(neighbors.get(clip.id),clip,"dipBlack")>0 ? onCut : undefined}
+                cutLimit={cutDuration(neighbors.get(clip.id),clip)}
                 onSelect={onSelectClip}
                 onDragStart={onClipDragStart}
                 onTrimStart={onClipTrimStart}

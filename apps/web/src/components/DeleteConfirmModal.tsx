@@ -1,3 +1,5 @@
+import { StudioDialog } from "./ui/dialog";
+import { Button } from "./ui/controls";
 import React, { useState } from "react";
 import type { Project } from "@agentcut/shared";
 
@@ -32,50 +34,29 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <h2 className="modal-title">Delete Project</h2>
-        </div>
-        <div className="modal-body">
-          <p style={{ marginBottom: "1rem", color: "var(--text-primary)" }}>
-            Are you sure you want to delete <strong>&ldquo;{project.name}&rdquo;</strong>?
-          </p>
-          <div
-            style={{
-              padding: "0.85rem",
-              backgroundColor: "rgba(239, 68, 68, 0.08)",
-              border: "1px solid rgba(239, 68, 68, 0.2)",
-              borderRadius: "var(--radius-sm)",
-              fontSize: "0.85rem",
-              color: "#fca5a5",
-              lineHeight: 1.4
-            }}
-          >
-            <strong>Note:</strong> Deletion removes only the project metadata. Original media files and disk contents are never modified or deleted.
-          </div>
+    <StudioDialog title="Delete project?" description={`“${project.name}” will be removed from your studio. The original media stays on disk.`} locked={isDeleting} onClose={onClose}>
+        <div>
           {error && <div className="form-error" style={{ marginTop: "0.75rem" }}>{error}</div>}
         </div>
         <div className="modal-footer">
-          <button
+          <Button
             type="button"
-            className="btn btn-secondary"
+            variant="outline"
             onClick={onClose}
             disabled={isDeleting}
           >
             Cancel
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
-            className="btn btn-danger"
+            variant="destructive"
             onClick={handleConfirm}
             disabled={isDeleting}
           >
             {isDeleting ? "Deleting..." : "Delete Project"}
-          </button>
+          </Button>
         </div>
-      </div>
-    </div>
+    </StudioDialog>
   );
 };
 

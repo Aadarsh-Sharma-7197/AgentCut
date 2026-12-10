@@ -11,6 +11,7 @@ import {
   SUPPORTED_EXTENSIONS
 } from "../config/storage.js";
 import { inspectVideo } from "../utils/ffprobe.js";
+import { prepareTimelineMedia } from "../services/picture-clip.js";
 import * as projectService from "../services/project.service.js";
 import * as mediaService from "../services/media.service.js";
 import * as audioExtractionService from "../services/audio-extraction.service.js";
@@ -21,6 +22,26 @@ import * as mediaIntelligenceService from "../services/media-intelligence.servic
 import * as mediaIndexService from "../services/media-index.service.js";
 import { SearchError } from "../services/media-index.service.js";
 import { resolveAssetAnalysisAudioPath } from "../config/storage.js";
+import { setTimeout as delay } from "node:timers/promises";
+
+// Existing API clients may wait for completion. The editor asks to return once the job is visible.
+async function respondToAnalysis<T extends {status:string}>(req:Request,res:Response,work:Promise<T>,read:()=>Promise<T|null>) {
+  if(req.query.background!=="1"){res.json({data:await work});return;}
+  let closed=false;
+  async function accepted():Promise<T> {
+    while(!closed) {
+      await delay(150);
+      if(closed)break;
+      const item=await read();
+      if(item && ["queued","processing","detecting","extracting"].includes(item.status))return item;
+    }
+    return work;
+  }
+  try {
+    const item=await Promise.race([work,accepted()]);
+    res.status(["queued","processing","detecting","extracting"].includes(item.status)?202:200).json({data:item});
+  } finally {closed=true;}
+}
 
 // Multer storage engine to save files directly into the project's media folder with a UUID
 const storage = multer.diskStorage({
@@ -53,7 +74,7 @@ export const uploadMiddleware = multer({
     if (!SUPPORTED_EXTENSIONS.includes(ext as (typeof SUPPORTED_EXTENSIONS)[number])) {
       return cb(
         new Error(
-          `Unsupported file extension: '${ext}'. Supported video formats are: ${SUPPORTED_EXTENSIONS.join(", ")}`
+          `Unsupported file extension: '${ext}'. Supported media formats are: ${SUPPORTED_EXTENSIONS.join(", ")}`
         )
       );
     }
@@ -86,19 +107,19 @@ export async function uploadMediaHandler(req: Request, res: Response): Promise<v
     return;
   }
 
-  const uploadedFilePath = req.file.path;
-  const storedFileName = req.file.filename;
+  let uploadedFilePath = req.file.path;
 
   try {
     // Validate video stream and extract metadata using FFprobe
-    const metadata = await inspectVideo(uploadedFilePath);
+    uploadedFilePath = await prepareTimelineMedia(uploadedFilePath);
+    const metadata = await inspectVideo(uploadedFilePath, /\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(req.file.originalname));
 
     const asset = await mediaService.createMediaAsset({
       projectId,
       originalName: req.file.originalname,
-      storedFileName,
+      storedFileName: path.basename(uploadedFilePath),
       fileSize: metadata.fileSize || req.file.size,
-      mimeType: req.file.mimetype || "video/mp4",
+      mimeType: uploadedFilePath !== req.file.path ? "video/mp4" : req.file.mimetype || "video/mp4",
       duration: metadata.duration,
       width: metadata.width,
       height: metadata.height,
@@ -279,8 +300,7 @@ export async function requestAudioExtractionHandler(req: Request, res: Response)
   }
 
   try {
-    const artifact = await audioExtractionService.requestAudioExtraction(projectId, assetId);
-    res.status(200).json({ data: artifact });
+    await respondToAnalysis(req,res,audioExtractionService.requestAudioExtraction(projectId, assetId),()=>audioExtractionService.getAudioExtraction(projectId,assetId));
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Audio extraction failed.";
     if (message.includes("not found on disk")) {
@@ -428,11 +448,10 @@ export async function detectSilenceHandler(req: Request, res: Response): Promise
   const { noiseThresholdDb, minDurationSeconds } = req.body || {};
 
   try {
-    const artifact = await silenceDetectionService.detectSilence(projectId, assetId, {
+    await respondToAnalysis(req,res,silenceDetectionService.detectSilence(projectId, assetId, {
       noiseThresholdDb,
       minDurationSeconds
-    });
-    res.status(200).json({ data: artifact });
+    }),()=>silenceDetectionService.getSilenceDetection(projectId,assetId));
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Silence detection failed.";
     if (
@@ -520,13 +539,12 @@ export async function requestTranscriptionHandler(req: Request, res: Response): 
   const { modelName, languageHint, device, computeType } = req.body || {};
 
   try {
-    const artifact = await transcriptionService.requestTranscription(projectId, assetId, {
+    await respondToAnalysis(req,res,transcriptionService.requestTranscription(projectId, assetId, {
       modelName,
       languageHint,
       device,
       computeType
-    });
-    res.status(200).json({ data: artifact });
+    }),()=>transcriptionService.getTranscription(projectId,assetId));
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Transcription failed.";
     if (
@@ -678,8 +696,7 @@ export async function requestSceneDetectionHandler(req: Request, res: Response):
       maxScenes: body.maxScenes !== undefined ? body.maxScenes : query.maxScenes
     };
 
-    const result = await sceneDetectionService.requestSceneDetection(projectId, assetId, rawParams);
-    res.status(200).json({ data: result });
+    await respondToAnalysis(req,res,sceneDetectionService.requestSceneDetection(projectId, assetId, rawParams),()=>sceneDetectionService.getSceneDetection(projectId,assetId));
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Failed to execute scene detection.";
     if (msg.includes("must be") || msg.includes("Invalid") || msg.includes("does not contain")) {

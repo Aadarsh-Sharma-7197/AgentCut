@@ -1,3 +1,4 @@
+import { transitions } from "@agentcut/shared";
 import React from "react";
 import type { Clip, TrackType } from "@agentcut/shared";
 import { calculateClipGeometry, formatClipDuration } from "../../utils/timelineCalculations";
@@ -13,6 +14,8 @@ interface TimelineClipProps {
   dragTimelineStart?: number;
   isTrimming?: boolean;
   trimPreviewClip?: Clip;
+  cutLimit?:number;
+  onCut?:(clip:Clip,duration?:number)=>void;
   onSelect?: (clipId: string) => void;
   onDragStart?: (clip: Clip, e: React.PointerEvent<HTMLDivElement>) => void;
   onTrimStart?: (clip: Clip, edge: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => void;
@@ -29,7 +32,7 @@ export const TimelineClip: React.FC<TimelineClipProps> = ({
   dragTimelineStart,
   isTrimming = false,
   trimPreviewClip,
-  onSelect,
+  onSelect,onCut,cutLimit=0,
   onDragStart,
   onTrimStart
 }) => {
@@ -100,6 +103,16 @@ export const TimelineClip: React.FC<TimelineClipProps> = ({
 
       <div className="clip-content-container">
         <div className="clip-title-row">
+          {onCut && <button type="button" className="clip-join" aria-label={`Edit incoming transition for ${displayName}`}
+            title={`${transitions[clip.effects?.transition ?? "cut"]} · Click to edit, drag to change duration`}
+            onPointerDown={e=>{e.stopPropagation();e.currentTarget.dataset.start=String(e.clientX);e.currentTarget.setPointerCapture(e.pointerId);}}
+            onPointerCancel={e=>{delete e.currentTarget.dataset.start;}}
+            onPointerUp={e=>{e.stopPropagation();
+              const pixels=e.clientX-Number(e.currentTarget.dataset.start);
+              if(cutLimit>0 && Math.abs(pixels)>3) onCut(clip,Math.max(0,Math.min(cutLimit,Math.min(cutLimit,clip.effects?.transitionSeconds ?? .4)+pixels/pps)));
+              delete e.currentTarget.dataset.start;
+            }}
+            onClick={e=>{e.stopPropagation();onCut(clip);}}>&#9680;</button>}
           <span className="clip-title">
             {isDragging && !isTargetCompatible ? `⚠️ ${displayName} (Incompatible)` : displayName}
           </span>

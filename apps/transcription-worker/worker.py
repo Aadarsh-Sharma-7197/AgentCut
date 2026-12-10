@@ -10,6 +10,8 @@ import os
 import json
 import traceback
 import math
+import tempfile
+import wave
 from typing import Optional, Dict, Any, List
 
 # Add NVIDIA CUDA & cuDNN DLL directories on Windows if present
@@ -237,7 +239,57 @@ def get_model(
             raise cuda_err
 
 
-def transcribe_audio(
+def transcribe_audio(audio_path: str, **options) -> Dict[str, Any]:
+    """Bound decoder memory on long PCM recordings and retain source-relative timestamps."""
+    with wave.open(audio_path, "rb") as source:
+        rate = source.getframerate()
+        total = source.getnframes()
+        block = rate * 300
+        if total <= block:
+            return transcribe_window(audio_path, **options)
+        channels, width = source.getnchannels(), source.getsampwidth()
+        segments = []
+        summary = None
+        offset = 0
+        with tempfile.TemporaryDirectory(prefix="agentcut-speech-") as directory:
+            window_path = os.path.join(directory, "window.wav")
+            while offset < total:
+                source.setpos(offset)
+                raw = source.readframes(min(block, total - offset))
+                frames = len(raw) // (channels * width)
+                if not frames:
+                    break
+                # Prefer a quiet boundary in the final two seconds of normal mono PCM.
+                if offset + frames < total and width == 2 and channels == 1:
+                    import numpy as np
+                    step = rate // 20
+                    tail = np.frombuffer(raw, dtype="<i2")[-2 * rate:].reshape(-1, step)
+                    quiet = int(np.argmin(np.abs(tail.astype(np.int32)).mean(axis=1)))
+                    frames -= 2 * rate - (quiet + 1) * step
+                    raw = raw[:frames * width]
+                # A zero PCM window cannot contain speech.
+                if raw.count(0) != len(raw):
+                    with wave.open(window_path, "wb") as out:
+                        out.setparams((channels, width, rate, 0, "NONE", "not compressed"))
+                        out.writeframes(raw)
+                    part = transcribe_window(window_path, **options)
+                    if summary is None or (not segments and part["segments"]):
+                        summary = part.copy()
+                    for cue in part["segments"]:
+                        for stamp in [cue, *(cue.get("words") or [])]:
+                            for key in ("start", "end"):
+                                stamp[key] = round(offset / rate + min(frames / rate, stamp[key]), 3)
+                        cue["id"] = len(segments)
+                        segments.append(cue)
+                offset += frames
+    if summary is None:
+        summary = {"success": True, "language": options.get("language") or "unknown",
+                   "model_name": options.get("model_name", "small")}
+    return {**summary, "segments": segments, "text": " ".join(s["text"] for s in segments),
+            "segment_count": len(segments), "duration": total / rate}
+
+
+def transcribe_window(
     audio_path: str,
     model_name: str = "small",
     language: Optional[str] = None,

@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect } from "react";
 import type { Timeline, RenderJob, RenderPlan } from "@agentcut/shared";
 import {
   validateRenderPlanApi,
   createRenderJobApi,
   getRenderJobApi,
+  listRenderJobsApi,
   cancelRenderJobApi,
   getRenderJobDownloadUrl
 } from "../../api/render";
@@ -14,6 +15,10 @@ interface TimelineExportModalProps {
   isOpen: boolean;
   onClose: () => void;
   timeline: Timeline | null;
+}
+
+function isActive(job: RenderJob | null) {
+  return !!job && ["queued", "validating", "rendering"].includes(job.status);
 }
 
 export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
@@ -27,6 +32,8 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
   const [plan, setPlan] = useState<RenderPlan | null>(null);
   const [currentJob, setCurrentJob] = useState<RenderJob | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [captionFormat, setCaptionFormat] = useState<"srt" | "vtt">("srt");
+  const [downloadingCaptions, setDownloadingCaptions] = useState(false);
   const [includeCaptions, setIncludeCaptions] = useState(false);
   const [dipToBlack, setDipToBlack] = useState(false);
   const [slowPushIn, setSlowPushIn] = useState(false);
@@ -38,71 +45,99 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
   }, [isOpen,timeline?.settings.dipToBlack,timeline?.settings.slowPushIn]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const [recent, setRecent] = useState<RenderJob[]>([]);
+  const [historyError, setHistoryError] = useState(false);
+  const [historyAttempt, setHistoryAttempt] = useState(0);
+  const [pollError, setPollError] = useState(false);
+  const jobId = currentJob?.id;
+  const rendering = isActive(currentJob);
 
-  // Clear polling interval on unmount
   useEffect(() => {
-    return () => {
-      if (pollIntervalRef.current) {
-        clearInterval(pollIntervalRef.current);
+    if (!isOpen || jobId) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const jobs = await listRenderJobsApi(projectId, 8);
+        if (disposed) return;
+        setRecent(jobs);
+        setHistoryError(false);
+        if (jobs.some(isActive)) timer = setTimeout(refresh, 5000);
+      } catch {
+        if (!disposed) setHistoryError(true);
       }
-    };
-  }, []);
+    }
+    void refresh();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [isOpen, projectId, jobId, historyAttempt]);
 
-  // Validate render plan when modal opens
-  const validatePlan = useCallback(async () => {
-    if (!isOpen) return;
+  useEffect(() => {
+    if (!isOpen || jobId) return;
+    let disposed = false;
     setIsValidating(true);
+    setPlan(null);
     setValidationErrors([]);
     setErrorMessage(null);
-
-    try {
-      const res = await validateRenderPlanApi(projectId, timeline || undefined);
-      setPlan(res.plan);
-      setValidationErrors(res.validation.errors || []);
-    } catch (err) {
-      setErrorMessage((err as Error).message || "Failed to validate render plan.");
-    } finally {
-      setIsValidating(false);
-    }
-  }, [isOpen, projectId, timeline]);
+    validateRenderPlanApi(projectId, timeline || undefined)
+      .then(result => {
+        if (disposed) return;
+        setPlan(result.plan);
+        setValidationErrors(result.validation.errors || []);
+      })
+      .catch(error => { if (!disposed) setErrorMessage(error.message || "Failed to validate render plan."); })
+      .finally(() => { if (!disposed) setIsValidating(false); });
+    return () => { disposed = true; };
+  }, [isOpen, projectId, timeline, jobId]);
 
   useEffect(() => {
-    if (isOpen && !currentJob) {
-      validatePlan();
-    }
-  }, [isOpen, validatePlan, currentJob]);
-
-  // Poll active render job until completion, failure, or cancellation
-  const startPollingJob = useCallback(
-    (jobId: string) => {
-      if (pollIntervalRef.current) {
-        clearInterval(pollIntervalRef.current);
+    setPollError(false);
+    if (!isOpen || !jobId || !rendering) return;
+    const id = jobId;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const updated = await getRenderJobApi(projectId, id);
+        if (disposed) return;
+        setCurrentJob(previous => previous?.id === id && isActive(previous) ? updated : previous);
+        setPollError(false);
+        if (!isActive(updated)) return;
+      } catch {
+        if (disposed) return;
+        setPollError(true);
       }
+      timer = setTimeout(refresh, 1500);
+    }
+    void refresh();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [isOpen, projectId, jobId, rendering]);
 
-      pollIntervalRef.current = setInterval(async () => {
-        try {
-          const updated = await getRenderJobApi(projectId, jobId);
-          setCurrentJob(updated);
-
-          if (
-            updated.status === "completed" ||
-            updated.status === "failed" ||
-            updated.status === "canceled"
-          ) {
-            if (pollIntervalRef.current) {
-              clearInterval(pollIntervalRef.current);
-              pollIntervalRef.current = null;
-            }
-          }
-        } catch (pollErr) {
-          console.error("[ExportModal] Polling error:", pollErr);
-        }
-      }, 1000);
-    },
-    [projectId]
-  );
-
+  const downloadCaptions = async () => {
+    if (!timeline || downloadingCaptions) return;
+    setDownloadingCaptions(true);
+    setErrorMessage(null);
+    try {
+      const response = await fetch(`/api/projects/${projectId}/render/captions.${captionFormat}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ timeline })
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error || "Could not download captions.");
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `agentcut-${projectId}-captions.${captionFormat}`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setErrorMessage((err as Error).message);
+    } finally {
+      setDownloadingCaptions(false);
+    }
+  };
   const handleStartRender = async () => {
     if (isSubmitting || isValidating || validationErrors.length > 0) return;
     setIsSubmitting(true);
@@ -111,7 +146,6 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
     try {
       const job = await createRenderJobApi(projectId, { outputConfig: { includeCaptions, dipToBlack, slowPushIn } });
       setCurrentJob(job);
-      startPollingJob(job.id);
     } catch (err) {
       setErrorMessage((err as Error).message || "Failed to enqueue render job.");
     } finally {
@@ -125,23 +159,14 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
     try {
       const canceledJob = await cancelRenderJobApi(projectId, currentJob.id);
       setCurrentJob(canceledJob);
-      if (pollIntervalRef.current) {
-        clearInterval(pollIntervalRef.current);
-        pollIntervalRef.current = null;
-      }
     } catch (err) {
       setErrorMessage((err as Error).message || "Failed to cancel render job.");
     }
   };
 
   const handleReset = () => {
-    if (pollIntervalRef.current) {
-      clearInterval(pollIntervalRef.current);
-      pollIntervalRef.current = null;
-    }
     setCurrentJob(null);
     setErrorMessage(null);
-    validatePlan();
   };
 
   if (!isOpen) {
@@ -154,7 +179,7 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
     currentJob?.status === "rendering";
 
   return (
-    <div className="export-modal-backdrop" onClick={isRendering ? undefined : onClose}>
+    <div className="export-modal-backdrop" onClick={isSubmitting ? undefined : onClose}>
       <div
         className="export-modal-dialog"
         onClick={(e) => e.stopPropagation()}
@@ -173,7 +198,7 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
             type="button"
             className="export-modal-close-btn"
             onClick={onClose}
-            disabled={isRendering}
+            disabled={isSubmitting}
             aria-label="Close"
           >
             ✕
@@ -210,7 +235,7 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
           {currentJob && (
             <div className="export-job-card">
               <div className="export-job-header">
-                <span className="job-status-badge job-status-{currentJob.status}">
+                <span className={`job-status-badge job-status-${currentJob.status}`}>
                   {currentJob.status === "queued" && "⏳ Queued in Render Engine"}
                   {currentJob.status === "validating" && "🔍 Validating Media Streams"}
                   {currentJob.status === "rendering" && "⚡ Rendering Video (FFmpeg)"}
@@ -291,6 +316,20 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
             </div>
           )}
 
+          {pollError && <p role="status">Reconnecting to export progress…</p>}
+          {!currentJob && (recent.length > 0 || historyError) && (
+            <section className="recent-exports" aria-label="Recent exports">
+              <h4>Recent exports</h4>
+              {historyError && <p role="status">Couldn’t refresh export history. <button onClick={() => setHistoryAttempt(n => n + 1)}>Retry</button></p>}
+              {recent.map(job => (
+                <button type="button" key={job.id} disabled={isSubmitting} onClick={() => { setCurrentJob(job); setErrorMessage(null); }}>
+                  <span>{new Date(job.createdAt).toLocaleString()}</span>
+                  <span>{job.status}{isActive(job) ? ` · ${job.progress}%` : ""}</span>
+                </button>
+              ))}
+            </section>
+          )}
+
           {/* Settings & Specifications Summary */}
           {!currentJob && plan && (
             <div className="export-specs-grid">
@@ -329,6 +368,15 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
           {!currentJob && <fieldset className="export-finishing"><legend>Finishing</legend>
             {timeline?.settings.floatingCaptions && <p>Floating captions will be burned into the picture from transcribed dialogue.</p>}
             <label><input type="checkbox" checked={includeCaptions} onChange={e => setIncludeCaptions(e.target.checked)} /> Include selectable captions from transcribed dialogue</label>
+            <label>Subtitle file format
+              <select value={captionFormat} disabled={downloadingCaptions} onChange={e => setCaptionFormat(e.target.value === "vtt" ? "vtt" : "srt")}>
+                <option value="srt">SubRip (.srt)</option>
+                <option value="vtt">WebVTT (.vtt)</option>
+              </select>
+            </label>
+            <button type="button" className="btn btn-secondary btn-sm" disabled={!timeline || downloadingCaptions || isValidating || validationErrors.length > 0} onClick={downloadCaptions}>
+              {downloadingCaptions ? "Preparing captions…" : `Download captions (.${captionFormat})`}
+            </button>
             <label><input type="checkbox" checked={dipToBlack} onChange={e => setDipToBlack(e.target.checked)} /> Dip to black between video clips</label>
             <label><input type="checkbox" checked={slowPushIn} onChange={e => setSlowPushIn(e.target.checked)} /> Slow push-in on each shot</label>
           </fieldset>}
@@ -342,6 +390,8 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
 
         <div className="export-modal-footer">
           {isRendering ? (
+            <>
+            <button type="button" className="btn btn-secondary" onClick={onClose}>Keep editing</button>
             <button
               type="button"
               className="btn btn-danger"
@@ -349,10 +399,14 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
             >
               ✕ Cancel Render
             </button>
-          ) : currentJob?.status === "completed" ? (
+            </>
+          ) : currentJob ? (
+            <>
+            <button type="button" className="btn btn-secondary" onClick={handleReset}>Export settings</button>
             <button type="button" className="btn btn-secondary" onClick={onClose}>
               Done
             </button>
+            </>
           ) : (
             <>
               <button

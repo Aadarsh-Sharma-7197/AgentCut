@@ -12,6 +12,7 @@ export interface CompactClipInfo {
   sourceStart: number;
   sourceEnd: number;
   duration: number;
+  coveredByEarlierClipId?: string;
 }
 
 export interface CompactTrackInfo {
@@ -57,6 +58,7 @@ export const getTimelineTool: AgentTool<Record<string, never>, GetTimelineOutput
     let totalClips = 0;
     const tracks: CompactTrackInfo[] = timeline.tracks.map((t: any) => {
       totalClips += t.clips.length;
+      const coveringShots = new Map<string, CompactClipInfo>();
       return {
         id: t.id,
         name: t.name,
@@ -67,15 +69,23 @@ export const getTimelineTool: AgentTool<Record<string, never>, GetTimelineOutput
         muted: t.muted,
         hidden: t.hidden,
         clipCount: t.clips.length,
-        clips: t.clips.map((c: any) => ({
+        clips: [...t.clips].sort((a,b)=>a.timelineStart-b.timelineStart).map(c => {
+          const earlier = coveringShots.get(c.assetId);
+          const covered = !c.effects && earlier && earlier.sourceStart <= c.sourceStart && earlier.sourceEnd >= c.sourceEnd;
+          if (!c.effects && (!earlier || c.sourceEnd-c.sourceStart > earlier.sourceEnd-earlier.sourceStart)) {
+            coveringShots.set(c.assetId,c);
+          }
+          return {
           id: c.id,
           assetId: c.assetId,
           trackId: c.trackId,
           timelineStart: c.timelineStart,
           sourceStart: c.sourceStart,
           sourceEnd: c.sourceEnd,
+          coveredByEarlierClipId: covered ? earlier.id : undefined,
           duration: Number((c.sourceEnd - c.sourceStart).toFixed(3))
-        }))
+          };
+        })
       };
     });
 

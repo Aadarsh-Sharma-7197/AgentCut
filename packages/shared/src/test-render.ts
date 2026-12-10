@@ -4,10 +4,15 @@ import {
   addTrack,
   addClip,
   addBrollOverlay,
+  addMusicBed,
   splitClipWithResult,
   trimClip,
   moveClip
 } from "./timeline/operations.js";
+import {defaultAudioMix,duckGain,speechOnTimeline,musicFades} from "./timeline/audio-mix.js";
+import { captionStyleAt, validStylePatch } from "./timeline/caption-style.js";
+import { cutDuration, setClipEffects, fitClipEffects } from "./timeline/clip-effects.js";
+import { checkCaptionTiming, resolveCaption, withCaptionEdit } from "./timeline/captions.js";
 import type { Timeline, Clip } from "./timeline/types.js";
 import {
   createRenderPlanFromTimeline,
@@ -32,6 +37,32 @@ export function runRenderTests(): { passed: number; failed: number } {
     }
   }
 
+  test("Caption corrections preserve original dialogue and clip their timing to trimmed footage", () => {
+    const cue = {id:0,start:1,end:3,text:"original words"};
+    const next = {id:1,start:3,end:4,text:"next"};
+    const correction = {assetId:"a",segmentId:0,start:1.2,end:2.4,text:"corrected words"};
+    const edits = withCaptionEdit([], correction);
+    assert.deepStrictEqual(resolveCaption(cue,edits[0],2,3), {start:2,end:2.4,text:"corrected words"});
+    assert.strictEqual(resolveCaption(cue,edits[0],2.5,3),null);
+    assert.strictEqual(resolveCaption(cue)?.text,"original words");
+    assert.ok(checkCaptionTiming(cue,[cue,next],edits,{...correction,end:3.4},4));
+    assert.strictEqual(withCaptionEdit(edits,{assetId:"a",segmentId:0,text:"revised"})[0].end,2.4);
+  });
+
+  test("Caption range overrides end exactly at the boundary and invalid style values are rejected", ()=>{
+    const ranges=[{start:0,end:2,style:{color:"#ffffff"}}];
+    assert.equal(captionStyleAt({color:"#aaaaaa"},{color:"#bbbbbb"},ranges,1.99).color,"#ffffff");
+    assert.equal(captionStyleAt({color:"#aaaaaa"},{color:"#bbbbbb"},ranges,2).color,"#bbbbbb");
+    assert.equal(validStylePatch({color:"red",duration:NaN}),false);
+  });
+  test("Cross dissolves respect source handles and never bridge a timeline gap", ()=>{
+    const previous={sourceStart:0,sourceEnd:1,timelineStart:0};
+    const next={sourceStart:.25,sourceEnd:2,timelineStart:1};
+    assert.equal(cutDuration(previous,next,"dissolve"),.25);
+    assert.equal(cutDuration(previous,{...next,sourceStart:0},"dipWhite"),1);
+    assert.equal(cutDuration(previous,{...next,timelineStart:1.1},"slide"),0);
+  });
+
   const baseClip: Clip = {
     id: "clip_01",
     assetId: "asset_v1",
@@ -55,6 +86,34 @@ export function runRenderTests(): { passed: number; failed: number } {
     assert.deepStrictEqual(edit.tracks[1].clips, base.tracks[0].clips);
     assert.strictEqual(base.tracks.length, 1);
     assert.throws(() => addBrollOverlay(edit, cutaway), /already contains B-roll/);
+  });
+
+  test("Clip effects survive rendering and splitting keeps fades on the exterior edges", () => {
+    const track = addTrack(createEmptyTimeline({projectId:"p"}), {id:baseClip.trackId,name:"Main",type:"video"});
+    const original = addClip(track, baseClip);
+    const fx = {monochrome:0.5,fadeIn:1,fadeOut:2};
+    const edit = setClipEffects(original,baseClip.id,fx);
+    assert.deepStrictEqual(createRenderPlanFromTimeline(edit).videoClips[0].effects,fx);
+    assert.strictEqual(original.tracks[0].clips[0].effects,undefined);
+    const split = splitClipWithResult(edit,baseClip.id,15).timeline.tracks[0].clips;
+    assert.deepStrictEqual(split.map(c => c.effects), [{...fx,fadeOut:0},{...fx,fadeIn:0}]);
+    const fitted = fitClipEffects(fx,1);
+    assert.ok(Math.abs(fitted.fadeIn + fitted.fadeOut - 1) < 1e-8);
+  });
+
+  test("Music keeps interview audio and follows trimmed speech after a clip is moved", () => {
+    const base=addClip(addTrack(createEmptyTimeline({projectId:"p"}),{id:baseClip.trackId,name:"Dialogue",type:"video"}),baseClip);
+    const mixed=addMusicBed(base,{assetId:"music",sourceStart:0,sourceEnd:8,timelineStart:10});
+    const plan=createRenderPlanFromTimeline(mixed);
+    assert.deepStrictEqual(validateRenderPlan(plan).errors,[]);
+    assert.strictEqual(plan.tracks[1].role,"music");
+    assert.deepStrictEqual(base.tracks[0].clips,mixed.tracks[0].clips);
+    const mix={...defaultAudioMix,duck:true,speech:[{assetId:baseClip.assetId,ranges:[{start:4,end:6},{start:7,end:8}]}]};
+    const ranges=speechOnTimeline(mix,[baseClip]);
+    assert.deepStrictEqual(ranges,[{start:10,end:11},{start:12,end:13}]);
+    assert.strictEqual(duckGain(ranges,10.5),.25);
+    assert.strictEqual(duckGain(ranges,11.5),1);
+    assert.deepStrictEqual(musicFades({...mix,fadeIn:2,fadeOut:2},2),{fadeIn:1,fadeOut:1});
   });
 
   // Test 1: Converting a valid timeline into a render plan

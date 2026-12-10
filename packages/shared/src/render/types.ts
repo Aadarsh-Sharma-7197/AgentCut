@@ -22,6 +22,7 @@ export interface RenderOutputConfig {
  * Represents a single rendered clip derived deterministically from a timeline clip.
  */
 export interface RenderClip {
+  effects?: import("../timeline/types.js").ClipEffects;
   clipId: string;
   assetId: string;
   trackId: string;
@@ -38,7 +39,7 @@ export interface RenderClip {
  * Represents a track within the render plan, preserving ordering and type.
  */
 export interface RenderTrack {
-  role?: "broll";
+  role?: "broll" | "music";
   trackId: string;
   name: string;
   type: TrackType;
@@ -54,6 +55,9 @@ export interface RenderTrack {
 export interface RenderPlan {
   projectId: string;
   timelineId: string;
+  audioMix?: import("../timeline/audio-mix.js").AudioMix;
+  captionStyleRanges?: import('../timeline/caption-style.js').CaptionStyleRange[];
+  captionStyle?: Partial<import('../timeline/caption-style.js').CaptionStyle>;
   captionEdits?: import("../timeline/types.js").CaptionEdit[];
   settings: {
     width: number;
@@ -118,6 +122,7 @@ export interface RenderJob {
  * Request payload for creating a render job.
  */
 export interface CreateRenderJobDTO {
+  sourceExcerpt?: {assetId:string;start:number;end:number};
   outputConfig?: Partial<RenderOutputConfig>;
 }
 

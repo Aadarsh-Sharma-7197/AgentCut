@@ -12,6 +12,7 @@ import { searchProjectIntelligenceHandler } from "../controllers/media.controlle
 import { mediaRouter } from "./media.routes.js";
 import { timelineRouter } from "./timeline.routes.js";
 import { renderRouter } from "./render.routes.js";
+import { generationRouter } from "./generation.routes.js";
 import { agentRouter } from "./agent.routes.js";
 
 export const projectRouter = Router();
@@ -33,6 +34,7 @@ projectRouter.delete("/:id", deleteProjectHandler);
 
 // Mount media assets routes under /api/projects/:projectId/media
 projectRouter.use("/:projectId/media", mediaRouter);
+projectRouter.use("/:projectId/generate-broll", generationRouter);
 
 // Project-wide media intelligence search (Step 5.6)
 projectRouter.get("/:projectId/intelligence/search", searchProjectIntelligenceHandler);

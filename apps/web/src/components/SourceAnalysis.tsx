@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { UnifiedMediaIntelligenceManifest } from "@agentcut/shared";
 import { SourceMoments, type SourceRange } from "./SourceMoments";
+import { RepeatedTakes } from "./RepeatedTakes";
 
 const jobs = [
   { key: "audio", name: "Extract audio", path: "audio/extract" },
@@ -9,7 +10,8 @@ const jobs = [
   { key: "scenes", name: "Detect scenes", path: "scenes" }
 ] as const;
 
-export function SourceAnalysis({ projectId, assetId, canAppend, onAppend }: {
+export function SourceAnalysis({ projectId, assetId, canAppend, onAppend, onRemoveTake }: {
+  onRemoveTake:(start:number,end:number)=>void;
   projectId: string; assetId: string; canAppend: boolean; onAppend: (range: SourceRange) => boolean;
 }) {
   const base = `/api/projects/${projectId}/media/${assetId}`;
@@ -43,7 +45,7 @@ export function SourceAnalysis({ projectId, assetId, canAppend, onAppend }: {
     setPending(path);
     setError("");
     try {
-      const res = await fetch(base + "/" + path, { method: "POST" });
+      const res = await fetch(base + "/" + path+"?background=1", { method: "POST" });
       if (!res.ok) throw new Error((await res.json()).error || "Could not start analysis.");
       setRevision(value => value + 1);
     } catch (err) {
@@ -65,7 +67,8 @@ export function SourceAnalysis({ projectId, assetId, canAppend, onAppend }: {
         <small title={result?.error}>{label}</small></div>;
     })}
     {error && <p role="status">{error} <button onClick={() => { setError(""); setRevision(value => value + 1); }}>Refresh</button></p>}
-    <SourceMoments base={base} canAppend={canAppend} onAppend={onAppend}
+    {manifest?.modalities.transcription.status==="completed" && <RepeatedTakes base={base} locked={!canAppend} onRemove={onRemoveTake}/>}
+    <SourceMoments base={base} projectId={projectId} assetId={assetId} canAppend={canAppend} onAppend={onAppend}
       speechReady={manifest?.modalities.transcription.status === "completed"} scenesReady={manifest?.modalities.scenes.status === "completed"} />
   </details>;
 }

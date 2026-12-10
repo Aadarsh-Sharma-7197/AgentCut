@@ -1,5 +1,8 @@
 import { useRef, useState, type CSSProperties, type FormEvent } from "react";
 import type { Project } from "@agentcut/shared";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { ArrowUpRight, Ellipsis, Pencil, Trash2, Play } from "lucide-react";
+import { Button } from "./ui/controls";
 
 interface ProjectCardProps {
   project: Project;
@@ -34,12 +37,12 @@ export function ProjectCard({ project, onOpen, onDelete, onRename }: ProjectCard
     finally { setSaving(false); }
   }
 
-  return <article className="project-card library-project" style={style}>
+  return <article className="project-card library-project" data-cover={["orbit","stripes","frames"][seed%3]} style={style}>
     <button className="project-cover" onClick={() => onOpen(project.id)} aria-label={`Open ${project.name}`}>
       <span className="cover-orbits" aria-hidden="true">{Array.from({length: 9}, (_, i) =>
         <i key={i} style={{ inset: (i * 4) + "%" }} />)}</span>
       <span className="cover-monogram" aria-hidden="true">{Array.from(project.name.trim())[0]?.toUpperCase()}</span>
-      <span className="cover-play" aria-hidden="true">▷</span>
+      <span className="cover-play" aria-hidden="true"><Play size={15}/></span>
     </button>
     <div className="project-body">
       {editing ? <form onSubmit={save} className="rename-project">
@@ -52,9 +55,12 @@ export function ProjectCard({ project, onOpen, onDelete, onRename }: ProjectCard
       </form> : <>
         <h3 className="project-name">{project.name}</h3>
         <time dateTime={project.updatedAt}>Updated {date.format(new Date(project.updatedAt))}</time>
-        <div className="project-tools"><button className="project-open" onClick={() => onOpen(project.id)}>Edit project</button>
-          <button ref={renameButton} onClick={() => { setDraft(project.name); setError(""); setEditing(true); }}>Rename</button>
-          <button className="project-remove" onClick={() => onDelete(project)}>Delete</button></div>
+        <div className="project-tools"><Button size="sm" variant="ghost" onClick={() => onOpen(project.id)}>Open editor <ArrowUpRight size={14}/></Button>
+          <DropdownMenu.Root><DropdownMenu.Trigger asChild><Button ref={renameButton} variant="ghost" size="icon" aria-label={"Actions for "+project.name}><Ellipsis size={18}/></Button></DropdownMenu.Trigger>
+            <DropdownMenu.Portal><DropdownMenu.Content className="ui-menu" align="end" sideOffset={6}>
+              <DropdownMenu.Item onSelect={()=>{setDraft(project.name);setError("");setEditing(true);}}><Pencil size={14}/>Rename</DropdownMenu.Item>
+              <DropdownMenu.Item data-danger="" onSelect={()=>onDelete(project)}><Trash2 size={14}/>Delete</DropdownMenu.Item>
+            </DropdownMenu.Content></DropdownMenu.Portal></DropdownMenu.Root></div>
       </>}
     </div>
   </article>;

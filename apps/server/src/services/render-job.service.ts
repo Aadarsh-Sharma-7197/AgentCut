@@ -4,12 +4,13 @@ import {
   type RenderJob,
   type RenderJobStatus,
   type CreateRenderJobDTO,
-  createRenderPlanFromTimeline
+  createRenderPlanFromTimeline, createEmptyTimeline, addTrack, addClip
 } from "@agentcut/shared";
 import { RenderJobDocument, toRenderJobDTO } from "../models/render-job.model.js";
 import * as timelineService from "./timeline.service.js";
+import { getMediaAssetById } from "./media.service.js";
 import { validateServerRenderPlan } from "./render-plan.service.js";
-import { executeRenderJob, cancelActiveRender, isJobActive } from "./render-pipeline.service.js";
+import { cancelActiveRender, isJobActive } from "./render-pipeline.service.js";
 
 const COLLECTION_NAME = "render_jobs";
 
@@ -22,6 +23,7 @@ export async function initRenderJobIndexes(): Promise<void> {
     const col = getCollection();
     await col.createIndex({ projectId: 1, createdAt: -1 });
     await col.createIndex({ jobId: 1 }, { unique: true });
+    await col.createIndex({status:1,createdAt:1});
   } catch (err) {
     console.error("[RenderJobService] Error creating indexes:", err);
   }
@@ -52,7 +54,26 @@ export async function createRenderJob(
   }
 
   // 2. Generate structured render plan
-  const plan = createRenderPlanFromTimeline(timeline, {
+  let sequence = timeline;
+  if (input?.sourceExcerpt !== undefined) {
+    const range = input.sourceExcerpt;
+    if (!range || typeof range.assetId !== "string" || !Number.isFinite(range.start) || !Number.isFinite(range.end)
+        || range.start < 0 || range.end <= range.start || range.end-range.start > 45.001) {
+      throw new RenderValidationError("Choose a source excerpt of up to 45 seconds.",[]);
+    }
+    const source = await getMediaAssetById(projectId,range.assetId);
+    if (!source?.asset.width || range.end > source.asset.duration + 0.001 || range.start >= source.asset.duration) {
+      throw new RenderValidationError("This excerpt is outside the project video.",[]);
+    }
+    sequence = createEmptyTimeline({projectId,id:timeline.id,settings:{width:720,height:1280,frameRate:timeline.settings.frameRate}});
+    sequence = addTrack(sequence,{id:"excerpt",type:"video",name:"Source excerpt"});
+    sequence = addClip(sequence,{trackId:"excerpt",assetId:range.assetId,timelineStart:0,sourceStart:range.start,
+      sourceEnd:Math.min(source.asset.duration,range.end),name:source.asset.originalName});
+    sequence.settings.floatingCaptions = true;
+    sequence.settings.captionStyle = timeline.settings.captionStyle;
+    sequence.settings.captionEdits = timeline.settings.captionEdits?.filter(edit=>edit.assetId===range.assetId);
+  }
+  const plan = createRenderPlanFromTimeline(sequence, {
     outputConfig: input?.outputConfig
   });
 
@@ -82,15 +103,8 @@ export async function createRenderJob(
     updatedAt: now
   };
 
-  await collection.insertOne(doc);
+  await collection.insertOne(doc, { ignoreUndefined: true });
   const dto = toRenderJobDTO(doc);
-
-  // Trigger background render pipeline asynchronously without blocking HTTP response
-  setImmediate(() => {
-    executeRenderJob(jobId).catch((err) => {
-      console.error(`[RenderJobService] Error starting render pipeline for job ${jobId}:`, err);
-    });
-  });
 
   return dto;
 }
@@ -121,14 +135,25 @@ export async function getRenderJobById(
 /**
  * Retrieves all render jobs for a project sorted by creation date descending.
  */
-export async function getRenderJobsByProject(projectId: string): Promise<RenderJob[]> {
+export async function getRenderJobsByProject(projectId: string, limit = 0): Promise<RenderJob[]> {
   const collection = getCollection();
   const docs = await collection
     .find({ projectId })
     .sort({ createdAt: -1 })
+    .limit(limit)
     .toArray();
 
   return docs.map(toRenderJobDTO);
+}
+
+export async function getRenderTimings(projectId:string) {
+  const docs=await getCollection().find({projectId,status:"completed",claimedAt:{$type:"date"}},
+    {projection:{createdAt:1,claimedAt:1,updatedAt:1}}).sort({createdAt:-1}).limit(100).toArray();
+  function p95(values:number[]) {
+    return values.length ? values.sort((a,b)=>a-b)[Math.ceil(values.length*.95)-1] : null;
+  }
+  return {samples:docs.length,queueP95Ms:p95(docs.map(j=>j.claimedAt!.getTime()-j.createdAt.getTime())),
+    processingP95Ms:p95(docs.map(j=>j.updatedAt.getTime()-j.claimedAt!.getTime()))};
 }
 
 /**
@@ -161,11 +186,7 @@ export async function updateRenderJobStatus(
     updateFields.outputMetadata = updates.outputMetadata;
   }
 
-  const filter: Record<string, unknown> = { jobId };
-  if (status !== "canceled") {
-    // A canceled job must never be overwritten by in-flight queued/validating/rendering updates
-    filter.status = { $ne: "canceled" };
-  }
+  const filter = {jobId,status:{$in:["queued","validating","rendering"] as RenderJobStatus[]}};
 
   const result = await collection.findOneAndUpdate(
     filter,

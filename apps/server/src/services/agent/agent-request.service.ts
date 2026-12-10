@@ -11,7 +11,8 @@ import {
   type AgentEditingPlan,
   type ExecutionReceipt,
   type Timeline,
-  executeEditingPlan,
+  type TranscriptData,
+  executeEditingPlan, resolveCaption, captionStyleAt,
   findActiveVideoClipAtTime,
   AGENT_SAFETY_LIMITS,
   isValidAgentStatusTransition
@@ -53,6 +54,7 @@ import {
   TimelineConcurrencyError,
   TimelineNotFoundError
 } from "../timeline.service.js";
+import { getTranscriptionWithTranscript } from "../transcription.service.js";
 import { getMediaIntelligenceManifest } from "../media-intelligence.service.js";
 import { getMediaAssetsByProject } from "../media.service.js";
 import { computePlanHash } from "./plan-hash.js";
@@ -221,14 +223,32 @@ export async function createAgentRequest(
     }
     const sources = new Map(assets.map(asset => [asset.id, {id:asset.id, name:asset.originalName.slice(0,200), duration:asset.duration}]));
     const shot = findActiveVideoClipAtTime({...timeline, tracks:timeline.tracks.filter(t => t.role !== "broll")}, sel.playhead);
+    const selectedClip=timeline.tracks.flatMap(t=>t.clips).find(c=>c.id===sel.clipId);
     editor = {
+      captionStyle:timeline.settings.captionStyle,
       playhead:sel.playhead, revision:sel.revision, selectedSource:sources.get(sel.sourceId ?? "") ?? null,
-      selectedClipId:timeline.tracks.some(t => t.clips.some(c => c.id === sel.clipId)) ? sel.clipId! : null,
+      selectedClipId:selectedClip?.id ?? null,
+      selectedClipRange:selectedClip && {timelineStart:selectedClip.timelineStart,timelineEnd:selectedClip.timelineStart+selectedClip.sourceEnd-selectedClip.sourceStart},
       underlyingShot:shot ? {id:shot.clip.id, assetId:shot.clip.assetId, end:shot.clipTimelineEnd} : null,
       mediaBin:sel.visibleSourceIds.flatMap(id => sources.get(id) ?? [])
     };
     if (editor.selectedSource) {
       const analysis = await getMediaIntelligenceManifest(projectId, editor.selectedSource.id);
+      if (analysis?.modalities.transcription.status === "completed") {
+        const sourceId = editor.selectedSource.id;
+        const transcript = (await getTranscriptionWithTranscript(projectId, sourceId))?.transcript;
+        const edits = new Map(timeline.settings.captionEdits?.filter(e => e.assetId === sourceId).map(e => [e.segmentId,e]));
+        const time = shot?.clip.assetId === sourceId ? shot.sourceTime : 0;
+        const cues = transcript?.segments ?? [];
+        const selected=sel.captionSegmentId===undefined ? -1 : cues.findIndex(s=>s.id===sel.captionSegmentId);
+        if(selected>=0) editor.selectedCaptionId=cues[selected].id;
+        const index = selected>=0 ? selected : cues.findIndex(s => (edits.get(s.id)?.end ?? s.end) > time);
+        const first = Math.max(0, (index < 0 ? cues.length - 1 : index) - 1);
+        editor.captionCues = cues.slice(first,first + 4).map(s => {
+          const edit = edits.get(s.id);
+          return {segmentId:s.id,wordTiming:!!resolveCaption(s,edit)?.words,style:captionStyleAt(timeline.settings.captionStyle,edit?.style,shot?.clip.assetId===sourceId && time>=(edit?.start ?? s.start) && time<(edit?.end ?? s.end) ? timeline.settings.captionStyleRanges : undefined,sel.playhead),start:edit?.start ?? s.start,end:edit?.end ?? s.end,text:(edit?.text ?? s.text).slice(0,500)};
+        });
+      }
       if (analysis) editor.analysis = Object.fromEntries(Object.entries(analysis.modalities).map(([key, item]) => [key,item.status]));
     }
     if (typeof dto.replyTo === "string") {
@@ -948,7 +968,18 @@ export async function approveAgentRequest(
 
     // 2. Pure sequential execution on working clone
     const assets = await getMediaAssetsByProject(projectId);
-    const execResult = executeEditingPlan(liveTimeline, plan, { assets });
+    const transcripts = new Map<string,TranscriptData>();
+    const needed = new Set(plan.operations.filter(op => op.type === "edit_caption").map(op => op.assetId));
+    if (plan.operations.some(op=>op.type==="set_audio_mix" && op.params.duck===true)) {
+      for (const track of liveTimeline.tracks.filter(t=>t.enabled && !t.role && t.type!=="caption"))
+        for (const c of track.clips) needed.add(c.assetId);
+    }
+    for (const id of needed) {
+      if (!id || !assets.some(a => a.id === id)) continue;
+      const result = await getTranscriptionWithTranscript(projectId,id);
+      if (result?.transcript) transcripts.set(id,result.transcript);
+    }
+    const execResult = executeEditingPlan(liveTimeline, plan, { assets, transcripts });
     if (!execResult.success) {
       const err = new ExecutionValidationFailedError(execResult.error);
       await markExecutionFailed(requestId, claimReceipt, err.message);

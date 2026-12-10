@@ -1,3 +1,5 @@
+import { initGenerationQueue } from "./routes/generation.routes.js";
+import { startRenderDispatcher } from "./services/render-dispatch.js";
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -118,9 +120,13 @@ export async function startServer() {
     registerTranscriptionWorkerShutdownHooks();
     registerSceneDetectionShutdownHooks();
     registerAgentShutdownHooks();
+    const stopGenerations=await initGenerationQueue();
+    const stopRenderQueue=process.env.AGENTCUT_EXTERNAL_RENDER_WORKERS==="1" ? ()=>{} : startRenderDispatcher();
     const server = app.listen(port, () => {
       console.log(`[Server] AgentCut API running on http://localhost:${port}`);
     });
+    server.once("close",stopGenerations);
+    server.once("close",stopRenderQueue);
     return server;
   } catch (err) {
     console.error("[Server] Fatal startup error: Could not connect to MongoDB.", err);
@@ -128,7 +134,7 @@ export async function startServer() {
   }
 }
 
-if (process.env.NODE_ENV !== "test") {
+if (process.env.NODE_ENV !== "test" && process.env.VERCEL !== "1") {
   startServer();
 }
 

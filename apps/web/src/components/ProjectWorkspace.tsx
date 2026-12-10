@@ -20,6 +20,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [selectedAsset, setSelectedAsset] = useState<MediaAsset | null>(null);
 
+  const onGeneratedAsset=useCallback((asset:MediaAsset)=>setMediaList(list=>list.some(a=>a.id===asset.id)?list:[asset,...list]),[]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const loadMedia = useCallback(async () => {
@@ -67,12 +68,12 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   return (
     <div className="workspace-container edit-room">
       <header className="project-strip"><button className="project-back" onClick={onBack}>Projects</button><span aria-hidden="true">/</span><h1>{project.name}</h1></header>
-      <input ref={fileInputRef} type="file" accept=".mp4,.mov,.mkv,.webm,.avi,.m4v" hidden onChange={handleFileSelect} />
+      <input ref={fileInputRef} type="file" accept=".mp4,.mov,.mkv,.webm,.avi,.m4v,.mp3,.wav,.m4a,.aac,.ogg,.flac,.png,.jpg,.jpeg,.gif" hidden onChange={handleFileSelect} />
       {isUploading && <p className="upload-progress" role="status">{uploadProgress}</p>}
       {uploadError && <div className="error-banner" role="alert">{uploadError}<button className="btn btn-secondary" onClick={() => setUploadError(null)}>Dismiss</button></div>}
       {mediaError && <div className="error-banner" role="alert">{mediaError}<button className="btn btn-secondary" onClick={loadMedia}>Retry</button></div>}
       <TimelineEditor projectId={project.id} mediaAssets={mediaList} selectedAssetId={selectedAsset?.id}
-        onSelectAsset={setSelectedAsset} onImport={() => fileInputRef.current?.click()} isUploading={isUploading} isLoadingMedia={isLoadingMedia} />
+        onSelectAsset={setSelectedAsset} onGeneratedAsset={onGeneratedAsset} onImport={() => fileInputRef.current?.click()} isUploading={isUploading} isLoadingMedia={isLoadingMedia} />
     </div>
   );
 };

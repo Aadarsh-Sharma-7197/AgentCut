@@ -1,3 +1,5 @@
+import { ArrowUpRight, Play, Menu, X } from "lucide-react";
+import { Button } from "./ui/controls";
 import { useState } from "react";
 import { FilmRibbon } from "./FilmRibbon";
 import { CutDemo } from "./CutDemo";
@@ -17,11 +19,11 @@ export function LandingPage({signedIn}: {signedIn: boolean}) {
       <div className="ac-shell">
         <header className="ac-nav">
           <Wordmark />
-          <button className="ac-menu" aria-expanded={menu} aria-controls="landing-navigation" onClick={()=>setMenu(!menu)}>Menu</button>
+          <button className="ac-menu" aria-expanded={menu} aria-controls="landing-navigation" onClick={()=>setMenu(!menu)} aria-label={menu ? "Close navigation" : "Open navigation"}>{menu ? <X size={20}/> : <Menu size={20}/>}</button>
           <nav id="landing-navigation" aria-label="Main navigation" data-open={menu} onClick={()=>setMenu(false)} onKeyDown={event=>{if(event.key==="Escape"){setMenu(false);document.querySelector<HTMLButtonElement>(".ac-menu")?.focus();}}}>
             <a href="#features">Features</a><a href="#demo">Editing demo</a><a href="#workflow">Workflow</a>
             {!signedIn && <a href="/signin">Sign in</a>}
-            <a className="ac-entry" href={destination}>{signedIn ? "Open studio" : "Create account"} ↗</a>
+            <Button asChild size="sm"><a href={destination}>{signedIn ? "Open studio" : "Create account"} <ArrowUpRight size={16}/></a></Button>
           </nav>
         </header>
         <main id="content">
@@ -31,8 +33,8 @@ export function LandingPage({signedIn}: {signedIn: boolean}) {
               <h1 id="ac-title">Find your<br /><span>first cut.</span></h1>
               <p>Give your footage a direction. AgentCut turns plain-English editing requests into changes you can review on your timeline.</p>
               <div className="ac-actions">
-                <a className="ac-primary" href={destination}>{signedIn ? "Open studio" : "Start editing"} ↗</a>
-                <a className="ac-listen" href="#demo"><span className="ac-play" aria-hidden="true" />Try the demo</a>
+                <Button asChild><a href={destination}>{signedIn ? "Open studio" : "Start editing"} <ArrowUpRight size={16}/></a></Button>
+                <Button asChild variant="outline"><a href="#demo"><Play size={15}/>Try the demo</a></Button>
               </div>
             </div>
           </section>
@@ -46,7 +48,7 @@ export function LandingPage({signedIn}: {signedIn: boolean}) {
               <div><dt>Finish the sequence.</dt><dd>Add a slow push-in, dip to black or include captions. Export the sequence as an MP4 while you work.</dd></div>
             </dl>
           </section>
-          <section className="ac-invite"><div><h2>Make your first cut.</h2><p>Bring a recording. Give it one editing instruction.</p></div><a className="ac-primary" href={destination}>{signedIn ? "Open studio" : "Create your studio"} ↗</a></section>
+          <section className="ac-invite"><div><h2>Make your first cut.</h2><p>Bring a recording. Give it one editing instruction.</p></div><Button asChild><a href={destination}>{signedIn ? "Open studio" : "Create your studio"} <ArrowUpRight size={16}/></a></Button></section>
         </main>
         <footer className="ac-footer"><div><Wordmark/><p>AI-assisted video editing.</p></div>
           <nav aria-label="Product"><strong>Product</strong><a href="#features">Features</a><a href="#demo">Interactive demo</a><a href="#workflow">Workflow</a></nav>

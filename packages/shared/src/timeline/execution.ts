@@ -1,3 +1,4 @@
+import { getTimelineDuration } from "./types.js";
 import type { Timeline, Track, Clip } from "./types.js";
 import { validateTimeline, TimelineValidationError } from "./validation.js";
 import {
@@ -6,9 +7,15 @@ import {
   moveClip,
   deleteClip,
   addBrollOverlay,
+  addMusicBed,
   generateId
 } from "./operations.js";
 import { cloneTimeline } from "./history.js";
+import {defaultAudioMix,validAudioMix} from "./audio-mix.js";
+import { cutDuration, setClipEffects } from "./clip-effects.js";
+import { validStylePatch } from "./caption-style.js";
+import { checkCaptionTiming, withCaptionEdit } from "./captions.js";
+import type { TranscriptData } from "../analysis/types.js";
 import type { MediaAsset } from "../index.js";
 import type {
   AgentEditingPlan,
@@ -35,6 +42,7 @@ export type ExecutionResult = ExecutionSuccessResult | ExecutionFailureResult;
 export interface ExecuteEditingPlanOptions {
   assets?: MediaAsset[] | Map<string, MediaAsset>;
   idGenerator?: () => string;
+  transcripts?: Map<string, TranscriptData>;
 }
 
 function findClipInTimeline(
@@ -245,6 +253,19 @@ function executeDeleteClip(
   return deleteClip(timeline, clipId, {
     assets: options?.assets
   });
+}
+
+export function removeSourceTake(timeline:Timeline, assetId:string, start:number, end:number):Timeline {
+  const populated=timeline.tracks.filter(t=>t.clips.length);
+  if(populated.length!==1 || populated[0].type!=="video" || !populated[0].enabled || populated[0].role) {
+    throw Error("Remove repeated takes on a single picture track before adding other layers.");
+  }
+  const matches=populated[0].clips.filter(c=>c.assetId===assetId && start<c.sourceEnd && end>c.sourceStart);
+  if(matches.length!==1 || start<matches[0].sourceStart || end>matches[0].sourceEnd) {
+    throw Error("This take must appear once, inside one timeline clip.");
+  }
+  return executeRemoveSilence(timeline,{id:generateId(),type:"remove_silence",description:"Remove reviewed take",
+    assetId,clipId:matches[0].id,params:{start,end}});
 }
 
 function executeRemoveSilence(
@@ -520,6 +541,68 @@ export function executeEditingPlan(
 
     try {
       switch (op.type) {
+        case "add_music_bed": {
+          const {sourceStart,sourceEnd,timelineStart}=op.timeRange ?? {};
+          if (!op.assetId || sourceStart===undefined || sourceEnd===undefined || timelineStart===undefined) throw new Error("Choose music and a source and timeline range.");
+          workingTimeline=addMusicBed(workingTimeline,{assetId:op.assetId,sourceStart,sourceEnd,timelineStart},options);
+          break;
+        }
+        case "set_audio_mix": {
+          const mix={...(workingTimeline.settings.audioMix ?? defaultAudioMix)};
+          for (const key of ["dialogue","music","fadeIn","fadeOut"] as const) {
+            if (typeof op.params[key] === "number") mix[key]=op.params[key];
+          }
+          if (typeof op.params.duck==="boolean") mix.duck=op.params.duck;
+          if (!validAudioMix(mix)) throw new Error("Invalid mix levels or fades.");
+          if (op.params.duck === true) {
+            const tracks=workingTimeline.tracks.filter(t=>t.enabled && !t.role && t.clips.length);
+            const audio=tracks.filter(t=>t.type==="audio");
+            const clips=(audio.length ? audio : tracks.filter(t=>t.type==="video")).flatMap(t=>t.clips);
+            const assets=options?.assets instanceof Map ? options.assets : new Map(options?.assets?.map(a=>[a.id,a]));
+            mix.speech=[...new Set(clips.map(c=>c.assetId))].filter(id=>!!assets.get(id)?.audioCodec).map(assetId=>{
+              const transcript=options?.transcripts?.get(assetId);
+              if (!transcript) throw new Error("Transcribe the dialogue source to enable music ducking.");
+              return {assetId,ranges:transcript.segments.filter(s=>s.end>s.start).map(({start,end})=>({start,end}))};
+            });
+            if (!mix.speech.length) throw new Error("Add dialogue before enabling music ducking.");
+          }
+          workingTimeline={...workingTimeline,settings:{...workingTimeline.settings,audioMix:mix}};
+          break;
+        }
+        case "set_clip_effects": {
+          const change: Partial<import("./types.js").ClipEffects> = {};
+          for (const key of ["monochrome","warmth","contrast","vignette","zoom","transitionSeconds","fadeIn","fadeOut"] as const) {
+            if (typeof op.params[key] === "number") change[key] = op.params[key];
+          }
+          if (typeof op.params.transition === "string") change.transition = op.params.transition as import("./types.js").CutTransition;
+          if (!op.clipId || !Object.keys(change).length) throw new Error("Specify a video clip and at least one effect value.");
+          if (change.transition && change.transition !== "cut") {
+            const track=workingTimeline.tracks.find(t=>t.type==="video" && !t.role && t.clips.some(c=>c.id===op.clipId));
+            const clips=track?.clips.slice().sort((a,b)=>a.timelineStart-b.timelineStart) ?? [];
+            const i=clips.findIndex(c=>c.id===op.clipId);
+            if(i<1 || !cutDuration(clips[i-1],clips[i],change.transition)) throw new Error("This transition needs adjacent base video clips and enough source footage.");
+          }
+          workingTimeline = setClipEffects(workingTimeline,op.clipId,change);
+          break;
+        }
+        case "edit_caption": {
+          const {assetId} = op;
+          const {segmentId, captionText} = op.params;
+          const transcript = assetId && options?.transcripts?.get(assetId);
+          const segment = transcript && transcript.segments.find(s => s.id === segmentId);
+          if (!assetId || !transcript || !segment) throw new Error("This caption cue is unavailable. Transcribe the source and select an existing cue.");
+          const {sourceStart, sourceEnd} = op.timeRange ?? {};
+          if (op.params.captionStyle !== undefined && !validStylePatch(op.params.captionStyle)) throw new Error("Invalid caption style.");
+          const change = {assetId, segmentId:segment.id,
+            ...(validStylePatch(op.params.captionStyle) && {style:op.params.captionStyle}),
+            ...(sourceStart !== undefined && {start:sourceStart}), ...(sourceEnd !== undefined && {end:sourceEnd}),
+            ...(typeof captionText === "string" && {text:captionText.trim()})};
+          const edits = workingTimeline.settings.captionEdits ?? [];
+          const issue = checkCaptionTiming(segment,transcript.segments,edits,change,transcript.duration);
+          if (issue) throw new Error(issue);
+          workingTimeline.settings = {...workingTimeline.settings, floatingCaptions:true, captionEdits:withCaptionEdit(edits,change)};
+          break;
+        }
         case "add_broll_overlay": {
           const {sourceStart, sourceEnd, timelineStart} = op.timeRange ?? {};
           if (!op.assetId || sourceStart === undefined || sourceEnd === undefined || timelineStart === undefined) {
@@ -529,9 +612,20 @@ export function executeEditingPlan(
             assetId: op.assetId, sourceStart, sourceEnd, timelineStart}, options);
           break;
         }
-        case "add_floating_captions":
-          workingTimeline.settings = {...workingTimeline.settings, floatingCaptions:true};
+        case "add_floating_captions": {
+          const {timelineStart,timelineEnd}=op.timeRange ?? {};
+          if (op.params.captionStyle !== undefined && !validStylePatch(op.params.captionStyle)) throw new Error("Invalid caption style.");
+          if(timelineStart!==undefined || timelineEnd!==undefined){
+            const style=op.params.captionStyle;
+            if(!validStylePatch(style) || timelineStart===undefined || timelineEnd===undefined || !Number.isFinite(timelineStart) || !Number.isFinite(timelineEnd) || timelineStart<0 || timelineEnd<=timelineStart || timelineEnd>getTimelineDuration(workingTimeline)) throw new Error("Select a valid sequence range and caption style.");
+            const ranges=[...(workingTimeline.settings.captionStyleRanges ?? []),{start:timelineStart,end:timelineEnd,style}];
+            workingTimeline.settings={...workingTimeline.settings,floatingCaptions:true,captionStyleRanges:ranges};
+            break;
+          }
+          workingTimeline.settings = {...workingTimeline.settings, floatingCaptions:true,
+            ...(validStylePatch(op.params.captionStyle) && {captionStyle:{...workingTimeline.settings.captionStyle,...op.params.captionStyle}})};
           break;
+        }
         case "split_clip": {
           const res = executeSplitClip(workingTimeline, op, options);
           workingTimeline = res.timeline;

@@ -1,4 +1,4 @@
-import { resolveCaption, type CaptionEdit, type RenderClip, type TranscriptData } from "@agentcut/shared";
+import { captionEntrance, captionStyleAt, validStyleRange, type CaptionStyleRange, validStylePatch, type CaptionStyle, resolveCaption, type CaptionEdit, type RenderClip, type TranscriptData } from "@agentcut/shared";
 
 function timestamp(seconds: number): string {
   const ms = Math.round(seconds * 1000);
@@ -7,12 +7,16 @@ function timestamp(seconds: number): string {
 }
 
 function captionCues(clips: RenderClip[], transcripts: Map<string, TranscriptData>, edits: CaptionEdit[]) {
-  const cues: {start:number;end:number;text:string}[] = [];
+  const cues: {start:number;end:number;text:string;style?:Partial<CaptionStyle>;words?:{word:string;start:number;end:number}[]}[] = [];
   for (const clip of [...clips].sort((a, b) => a.timelineStart - b.timelineStart)) {
     const byId = new Map(edits.filter(e => e.assetId === clip.assetId).map(e => [e.segmentId,e]));
     for (const segment of transcripts.get(clip.assetId)?.segments ?? []) {
       const cue = resolveCaption(segment, byId.get(segment.id), clip.sourceStart, clip.sourceEnd);
-      if (cue) cues.push({start:clip.timelineStart + cue.start - clip.sourceStart, end:clip.timelineStart + cue.end - clip.sourceStart, text:cue.text});
+      if (cue) {
+        const offset = clip.timelineStart-clip.sourceStart;
+        cues.push({start:offset+cue.start,end:offset+cue.end,text:cue.text,style:byId.get(segment.id)?.style,
+          words:cue.words?.map(w=>({word:w.word.trim(),start:offset+Math.max(cue.start,w.start),end:offset+Math.min(cue.end,w.end)}))});
+      }
     }
   }
   return cues.sort((a,b) => a.start - b.start);
@@ -21,24 +25,61 @@ export function buildCaptionSrt(clips: RenderClip[], transcripts: Map<string, Tr
   return captionCues(clips,transcripts,edits).map((cue,i)=>`${i+1}\n${timestamp(cue.start)} --> ${timestamp(cue.end)}\n${cue.text}\n`).join("\n");
 }
 
-export function buildFloatingCaptions(clips: RenderClip[], transcripts: Map<string, TranscriptData>, width:number, height:number, edits: CaptionEdit[] = []): string {
+export function buildCaptionVtt(clips: RenderClip[], transcripts: Map<string, TranscriptData>, edits: CaptionEdit[] = []): string {
+  const cues = captionCues(clips, transcripts, edits);
+  if (!cues.length) return "";
+  const time = (seconds: number) => timestamp(seconds).replace(",", ".");
+  const blocks = cues.map(({start, end, text}) => {
+    const escaped = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return `${time(start)} --> ${time(end)}\n${escaped}\n`;
+  });
+  return "WEBVTT\n\n" + blocks.join("\n");
+}
+
+export function buildFloatingCaptions(clips: RenderClip[], transcripts: Map<string, TranscriptData>, width:number, height:number, edits: CaptionEdit[] = [], sequenceStyle?: Partial<CaptionStyle>, ranges:CaptionStyleRange[] = []): string {
   const cues = captionCues(clips,transcripts,edits);
   if (!cues.length) return "";
-  const x = Math.round(width/2), y = Math.round(height*.86);
-  const fontSize = Math.round(Math.min(height*.054,width*.075));
   const assTime = (seconds:number) => timestamp(seconds).replace(",",".").slice(0,-1);
-  const lines = cues.map(({start,end,text}) => {
-    const phrase = text.replace(/[{}\\]/g," ");
-    const motion = `{\\move(${x},${y+Math.round(fontSize*.55)},${x},${y},0,${Math.min(320,Math.round((end-start)*1000))})}`;
-    return `Dialogue: 0,${assTime(start)},${assTime(end)},Default,,0,0,0,,${motion}${phrase}`;
-  });
+  const assColor = (hex:string) => "&H"+hex.slice(5)+hex.slice(3,5)+hex.slice(1,3)+"&";
+  const safeText = (text:string) => text.replace(/[{}\\]/g," ");
+  const lines:string[] = [];
+  if (!ranges.every(validStyleRange)) throw new Error("Invalid caption style range.");
+  for (const original of cues) {
+    const bounds=[...new Set([original.start,original.end,...ranges.flatMap(r=>[r.start,r.end]).filter(t=>t>original.start && t<original.end)])].sort((a,b)=>a-b);
+    for (let part=1;part<bounds.length;part++) {
+      const cue={...original,start:bounds[part-1],end:bounds[part]};
+      if ([sequenceStyle,cue.style].some(s=>s !== undefined && !validStylePatch(s))) throw new Error("Invalid caption style.");
+      const style = captionStyleAt(sequenceStyle,cue.style,ranges,cue.start);
+      const size = Math.min(height*style.size/100,width*.075);
+      const x = Math.round(width/2), y = Math.round(height*style.position/100);
+      const ms = Math.min(style.duration,Math.round(1000*(cue.end-cue.start)));
+      const entrance=captionEntrance(style);
+      const words = style.look==="highlight" ? cue.words : undefined;
+      const times = [...new Set([cue.start,...(words?.flatMap(w=>[w.start,w.end]).filter(t=>t>cue.start && t<cue.end) ?? []),cue.end])].sort((a,b)=>a-b);
+      for (let i=0;i<times.length-1;i++) {
+        const start=assTime(times[i]), end=assTime(times[i+1]);
+        if (start===end) continue;
+        const elapsed=Math.round((times[i]-cue.start)*1000);
+        const remaining=Math.max(0,ms-elapsed);
+        const progress=ms ? Math.min(1,elapsed/ms) : 1;
+        const scale=85+15*progress;
+        const position = entrance==="rise" && remaining ? `\\move(${x},${y+Math.round(size*.55*(1-progress))},${x},${y},0,${remaining})` : `\\pos(${x},${y})`;
+        const pop = entrance==="pop" && remaining ? `\\fscx${scale}\\fscy${scale}\\t(0,${remaining},\\fscx100\\fscy100)` : "";
+        const base = `{${position}${pop}\\fn${style.font}\\fs${size.toFixed(2)}\\1c${assColor(style.color)}\\bord${(size*style.outline/100).toFixed(2)}}`;
+        const phrase = words ? words.map(w=>times[i]>=w.start && times[i]<w.end
+          ? `{\\1c${assColor(style.accent)}}${safeText(w.word)}{\\1c${assColor(style.color)}}` : safeText(w.word)).join(" ") : safeText(cue.text);
+        lines.push(`Dialogue: 0,${start},${end},${style.background?"Box":"Default"},,0,0,0,,${base}${phrase}`);
+      }
+    }
+  }
   return `[Script Info]
 ScriptType: v4.00+
 PlayResX: ${width}
 PlayResY: ${height}
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: Default,Arial,${fontSize},&H00FFFFFF,&H00FFFFFF,&H00101010,&H70000000,-1,0,0,0,100,100,0,0,1,2,1,2,24,24,16,1
+Style: Box,Arial,48,&H00FFFFFF,&H00FFFFFF,&H00101010,&H00101010,-1,0,0,0,100,100,0,0,3,2,0,2,${Math.round(width*.05)},${Math.round(width*.05)},16,1
+Style: Default,Arial,48,&H00FFFFFF,&H00FFFFFF,&H00101010,&H70000000,-1,0,0,0,100,100,0,0,1,2,0,2,${Math.round(width*.05)},${Math.round(width*.05)},16,1
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 ${lines.join("\n")}

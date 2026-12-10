@@ -278,6 +278,7 @@ export async function probeWorkerHardware(): Promise<WorkerProbeResult> {
  * Executes audio transcription through the worker process.
  */
 export async function executeWorkerTranscription(options: {
+  audioDuration?:number;
   audioPath: string;
   modelName: "small" | "base";
   languageHint?: string;
@@ -300,7 +301,7 @@ export async function executeWorkerTranscription(options: {
     download_root: downloadRoot
   };
 
-  return sendRequestToWorker(req, 600000); // 10 minute timeout for large audio
+  return sendRequestToWorker(req, Math.max(600000, Math.min(86400000,(options.audioDuration ?? 0)*2000)));
 }
 
 /**

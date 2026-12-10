@@ -30,6 +30,9 @@ export function cloneTimeline(timeline: Timeline): Timeline {
 export function areTimelinesEquivalent(a: Timeline, b: Timeline): boolean {
   if (a === b) return true;
   if (
+    JSON.stringify(a.settings.captionStyleRanges) !== JSON.stringify(b.settings.captionStyleRanges) ||
+    JSON.stringify(a.settings.captionStyle) !== JSON.stringify(b.settings.captionStyle) ||
+    JSON.stringify(a.settings.audioMix) !== JSON.stringify(b.settings.audioMix) ||
     JSON.stringify(a.settings.captionEdits ?? []) !== JSON.stringify(b.settings.captionEdits ?? []) ||
     Boolean(a.settings.monochrome) !== Boolean(b.settings.monochrome) ||
     Boolean(a.settings.dipToBlack) !== Boolean(b.settings.dipToBlack) ||
@@ -67,6 +70,7 @@ export function areTimelinesEquivalent(a: Timeline, b: Timeline): boolean {
         cA.sourceEnd !== cB.sourceEnd ||
         cA.assetId !== cB.assetId ||
         cA.trackId !== cB.trackId ||
+        JSON.stringify(cA.effects) !== JSON.stringify(cB.effects) ||
         cA.name !== cB.name
       ) {
         return false;

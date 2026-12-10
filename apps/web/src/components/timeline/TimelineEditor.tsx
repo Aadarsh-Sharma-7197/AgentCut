@@ -1,7 +1,13 @@
+import { ToolPicker, type EditingTool } from "./ToolPicker";
+import { Button } from "../ui/controls";
+import { Download, PanelRight, X } from "lucide-react";
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import type { Timeline, MediaAsset, Clip, Track, TrackType } from "@agentcut/shared";
 import {
   getTimelineDuration,
+  transitions, cutDuration, setClipEffects, type CutTransition,
+  neutralClipEffects,
+  type ClipEffects,
   moveClip,
   splitClipWithResult,
   trimClip,
@@ -9,6 +15,8 @@ import {
   addTrack,
   addClip,
   addBrollOverlay,
+  removeSourceTake,
+  addMusicBed,
   findActiveVideoClipAtTime,
   createEmptyTimeline,
   renameTrack,
@@ -29,6 +37,9 @@ import {
   formatClipDuration,
   DEFAULT_ZOOM
 } from "../../utils/timelineCalculations";
+import { AudioMixer } from "./AudioMixer";
+import { GenerateBroll } from "./GenerateBroll";
+import { CaptionEditor } from "./CaptionEditor";
 import { EffectLibrary } from "./EffectLibrary";
 import { TimelineVersions } from "./TimelineVersions";
 import { TimelinePreview } from "./TimelinePreview";
@@ -48,6 +59,7 @@ interface TimelineEditorProps {
   mediaAssets: MediaAsset[];
   selectedAssetId?: string;
   onSelectAsset: (asset: MediaAsset) => void;
+  onGeneratedAsset:(asset:MediaAsset)=>void;
   onImport: () => void;
   isUploading: boolean;
   isLoadingMedia: boolean;
@@ -78,7 +90,7 @@ interface TrimState {
 export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   projectId,
   mediaAssets,
-  selectedAssetId, onSelectAsset, onImport, isUploading, isLoadingMedia
+  selectedAssetId, onSelectAsset, onGeneratedAsset, onImport, isUploading, isLoadingMedia
 }) => {
   const [timeline, setTimeline] = useState<Timeline | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -133,10 +145,37 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
 
   // Agent Assistant dock state
-  const [sidePanel, setSidePanel] = useState<"agent" | "inspector" | "effects" | "source">("agent");
+  const [captionPreview,setCaptionPreview]=useState<Partial<Timeline["settings"]>>();
+  const [compareClip,setCompareClip]=useState(false);
+  const [takePreview,setTakePreview]=useState<Timeline>();
+  const [loopCut,setLoopCut]=useState(false);
+  const [effectDraft,setEffectDraft] = useState<ClipEffects | null>(null);
+  const [sidePanel, setSidePanel] = useState<EditingTool>("agent");
   const [binView, setBinView] = useState<"media" | "index">("media");
   const [sourceQuery, setSourceQuery] = useState("");
-  const [isAgentOpen, setIsAgentOpen] = useState<boolean>(true);
+  const [isAgentOpen, setIsAgentOpen] = useState(()=>!window.matchMedia("(max-width: 760px)").matches);
+  const [captionSelection,setCaptionSelection]=useState<{assetId:string;segmentId:number}>();
+  const [captionStop,setCaptionStop]=useState<number>();
+  const sidebarToggle=useRef<HTMLButtonElement>(null);
+  useEffect(()=>{setCaptionStop(undefined);},[sidePanel,selectedClipId,selectedAssetId]);
+  const closeTools=useCallback(()=>{
+    setIsAgentOpen(false);
+    setCaptionPreview(undefined);
+    setCaptionStop(undefined);
+    setLoopCut(false);
+    if(loopCut || captionStop!==undefined)setIsPlaying(false);
+    sidebarToggle.current?.focus({preventScroll:true});
+  },[loopCut,captionStop]);
+  useEffect(()=>{
+    if(!isAgentOpen)return;
+    function escape(event:KeyboardEvent){
+      if(event.key==="Escape" && !event.defaultPrevented && !document.querySelector('[aria-modal="true"]')) closeTools();
+    }
+    window.addEventListener("keydown",escape);
+    return ()=>window.removeEventListener("keydown",escape);
+  },[isAgentOpen,closeTools]);
+  const toolsBody=useRef<HTMLDivElement>(null);
+  useEffect(()=>{toolsBody.current?.scrollTo(0,0);},[sidePanel]);
   const [isAgentExecuting, setIsAgentExecuting] = useState<boolean>(false);
   const lastSynchronizedExecutionId = useRef<string | null>(null);
 
@@ -152,11 +191,12 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const handleInitializeTimeline = useCallback(
     async (assetsToUse: MediaAsset[]) => {
       if (!assetsToUse || assetsToUse.length === 0) return;
+      const primaryAsset = assetsToUse.find(a => !!a.videoCodec);
+      if (!primaryAsset) return;
       setIsLoading(true);
       setError(null);
       hasAutoInitialized.current = true;
       try {
-        const primaryAsset = assetsToUse[0];
         const duration = primaryAsset.duration || 10;
         const baseTl = createEmptyTimeline({
           projectId,
@@ -618,7 +658,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       if (
         target &&
         (target.tagName === "INPUT" ||
-          target.closest("button, select, [role=dialog]") ||
+          target.closest("button, select, [role=dialog], [role=menu]") ||
           target.tagName === "TEXTAREA" ||
           target.isContentEditable)
       ) {
@@ -926,9 +966,38 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
   const frameRate = timeline?.settings?.frameRate ?? 30;
   const selectedSource = mediaAssets.find(asset => asset.id === selectedAssetId);
+  const captionSource=mediaAssets.find(a=>a.id===selectedClipInfo?.clip.assetId) ?? selectedSource;
   const visibleAssets = mediaAssets.filter(asset => asset.originalName.toLowerCase().includes(sourceQuery.trim().toLowerCase()));
   const editIndex = (timeline?.tracks ?? []).flatMap(track => track.clips.map(clip => ({clip, track})))
     .sort((a,b) => a.clip.timelineStart - b.clip.timelineStart);
+  const effectClip = selectedClipInfo?.track.type === "video" ? selectedClipInfo.clip : undefined;
+  const orderedShots=useMemo(()=>selectedClipInfo?.track.clips.slice().sort((a,b)=>a.timelineStart-b.timelineStart) ?? [],[selectedClipInfo?.track]);
+  const previousShot=orderedShots[orderedShots.findIndex(c=>c.id===effectClip?.id)-1];
+  const effectValues=effectDraft ?? effectClip?.effects ?? neutralClipEffects;
+  const transitionLimit=effectClip ? cutDuration(previousShot,effectClip,effectValues.transition) : 0;
+  useEffect(() => setEffectDraft(null), [sidePanel,selectedClipId,timeline]);
+  useEffect(()=>{setCaptionPreview(undefined);setLoopCut(false);setCompareClip(false);},[timeline,sidePanel,selectedClipId,selectedAssetId]);
+  useEffect(()=>{
+    if (loopCut && isPlaying && effectClip && currentTime>=Math.min(timelineDuration,effectClip.timelineStart+.6)-.04) handleSeek(Math.max(0,effectClip.timelineStart-(effectValues.transitionSeconds ?? .4)-.4));
+  },[loopCut,isPlaying,effectClip,currentTime,timelineDuration,effectValues.transitionSeconds,handleSeek]);
+  useEffect(()=>{
+    if(captionStop!==undefined && currentTime>=captionStop && isPlaying){
+      setIsPlaying(false);setCaptionStop(undefined);
+    }
+  },[captionStop,currentTime,isPlaying]);
+  useEffect(()=>{setTakePreview(undefined);},[timeline,sidePanel,isAgentOpen]);
+  const previewTimeline = useMemo(() => takePreview && sidePanel==="generate" ? takePreview : timeline && captionPreview && sidePanel==="captions" ? {...timeline,settings:{...timeline.settings,...captionPreview}}
+    : timeline && effectClip && compareClip ? setClipEffects(timeline,effectClip.id,{...neutralClipEffects,zoom:0,vignette:0,warmth:0,contrast:0,transition:"cut"})
+    : timeline && effectClip && effectDraft && (sidePanel === "effects" || sidePanel === "cut")
+    ? setClipEffects(timeline,effectClip.id,effectDraft) : timeline, [timeline,effectClip,effectDraft,sidePanel,captionPreview,compareClip,takePreview]);
+  function commitClipEffects(values:ClipEffects) {
+    if (!timeline || !effectClip || isAgentExecuting) return;
+    const next = setClipEffects(timeline,effectClip.id,values);
+    historyRef.current.push(next);
+    updateHistoryFlags();
+    persistTimeline(next);
+    setEffectDraft(null);
+  }
   function updateSettings(changes: Partial<Timeline["settings"]>) {
     if (!timeline || isAgentExecuting) return;
     const updated = {...timeline,settings:{...timeline.settings,...changes}};
@@ -951,6 +1020,17 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     } catch (err) {
       setNoticeMessage(err instanceof Error ? err.message : "Could not duplicate the selected clip.");
     }
+  }
+  function placeMusic() {
+    if (!timeline || !selectedSource?.audioCodec || isAgentExecuting) return;
+    const remaining=getTimelineDuration(timeline)-currentTime;
+    if (remaining<=0) {setNoticeMessage("Place the playhead inside the sequence to add music.");return;}
+    try {
+      const id=crypto.randomUUID();
+      const next=addMusicBed(timeline,{id,assetId:selectedSource.id,sourceStart:0,
+        sourceEnd:Math.min(remaining,selectedSource.duration),timelineStart:currentTime,name:selectedSource.originalName},{assets:mediaAssets});
+      historyRef.current.push(next);updateHistoryFlags();persistTimeline(next);setSelectedClipId(id);setSidePanel("audio");
+    } catch (err) {setNoticeMessage(err instanceof Error ? err.message : "Could not place music.");}
   }
   function coverWithBroll() {
     if (!timeline || !selectedSource || isAgentExecuting) return;
@@ -1030,21 +1110,21 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
           {mediaAssets.length > 0 && !visibleAssets.length && <small>No matching clips.</small>}
           {isLoadingMedia && <small>Loading media…</small>}
           {!isLoadingMedia && !mediaAssets.length && <small>Your imported clips appear here.</small>}
-          {visibleAssets.map(asset => <button key={asset.id} className="source-row" aria-pressed={asset.id === selectedAssetId} onClick={() => { lastSoughtAsset.current = asset.id; onSelectAsset(asset); setIsAgentOpen(true); setSidePanel("source"); }}>
+          {visibleAssets.map(asset => <button key={asset.id} className="source-row" aria-pressed={asset.id === selectedAssetId} onClick={() => { lastSoughtAsset.current = asset.id; setSelectedClipId(null);onSelectAsset(asset); setIsAgentOpen(true); setSidePanel("source"); }}>
             <span className="source-frame" aria-hidden="true">▷</span>
-            <span><strong>{asset.originalName}</strong><small>{asset.width} × {asset.height} · {formatTimeCode(asset.duration)}</small></span>
+            <span><strong>{asset.originalName}</strong><small>{asset.videoCodec ? `${asset.width} × ${asset.height}` : "Audio"} · {formatTimeCode(asset.duration)}</small></span>
           </button>)}
         </div>
         </>}
       </aside>
       <section className="monitor-dock" aria-label="Program monitor">
         <header className="dock-heading"><h2>Program monitor</h2>
-          <div><button className="agent-toggle" aria-expanded={isAgentOpen} onClick={() => setIsAgentOpen(value => !value)}>{isAgentOpen ? "Hide sidebar" : "Show sidebar"}</button>
-          <button className="desk-export" disabled={!timeline} onClick={() => setIsExportModalOpen(true)}>Export MP4</button></div>
+          <div><Button ref={sidebarToggle} variant="outline" size="sm" aria-controls="editing-sidebar" aria-expanded={isAgentOpen} onClick={() => isAgentOpen ? closeTools() : setIsAgentOpen(true)}><PanelRight size={14}/>{isAgentOpen ? "Hide sidebar" : "Show sidebar"}</Button>
+          <Button size="sm" disabled={!timeline} onClick={() => setIsExportModalOpen(true)}><Download size={14}/>Export MP4</Button></div>
         </header>
         {timeline ? (<TimelinePreview
         projectId={projectId}
-        timeline={timeline}
+        timeline={previewTimeline}
         currentTime={currentTime}
         totalDuration={timelineDuration}
         isPlaying={isPlaying}
@@ -1057,40 +1137,135 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 ) : <div className="empty-monitor"><span className="monitor-frame" aria-hidden="true">▷</span>
           <strong>{isLoading ? "Loading sequence…" : "No footage in sequence"}</strong><small>Import a source clip to preview your edit.</small></div>}
       </section>
-      <aside className="agent-dock" hidden={!isAgentOpen} aria-label="Editing sidebar">
-        <header className="dock-heading desk-tabs" aria-label="Editing tools">
-          <button aria-pressed={sidePanel==="agent"} onClick={()=>setSidePanel("agent")}>Edit agent</button>
-          <button aria-pressed={sidePanel==="source"} onClick={()=>setSidePanel("source")}>Source</button>
-          <button aria-pressed={sidePanel==="effects"} onClick={()=>setSidePanel("effects")}>Effects</button>
-          <button aria-pressed={sidePanel==="inspector"} onClick={()=>setSidePanel("inspector")}>Inspector</button>
-        </header>
+      <aside id="editing-sidebar" className="agent-dock" hidden={!isAgentOpen} aria-label="Editing sidebar"
+        onKeyDown={e=>{if(e.key==="Escape" && !e.defaultPrevented){e.stopPropagation();closeTools();}}}>
+        <div className="inspector-shell">
+          <header className="inspector-heading">
+            <ToolPicker value={sidePanel} onChange={setSidePanel}/>
+            <Button variant="ghost" size="icon" aria-label="Close editing sidebar" onClick={closeTools}><X size={15}/></Button>
+          </header>
+          <div ref={toolsBody} className="inspector-body" data-tool={sidePanel}>
+        {sidePanel==="generate" && (timeline ? <GenerateBroll key={projectId} assets={mediaAssets} projectId={projectId} start={currentTime} revision={timeline.revision ?? 1}
+          available={findActiveVideoClipAtTime({...timeline,tracks:timeline.tracks.filter(t=>!t.role)},currentTime)?.timeRemainingInClip ?? 0}
+          aspect={timeline.settings.width===timeline.settings.height && timeline.settings.width ? "1:1" : (timeline.settings.height ?? 1080)>(timeline.settings.width ?? 1920) ? "9:16":"16:9"}
+          locked={isAgentExecuting || saveStatus==="saving"} onAsset={onGeneratedAsset} onPlace={(asset,start,duration,preview)=>{
+            const shot=findActiveVideoClipAtTime({...timeline,tracks:timeline.tracks.filter(t=>!t.role)},start);
+            if(!shot)return "Place the playhead inside a video shot.";
+            const end=Math.min(duration,asset.duration,shot.timeRemainingInClip);
+            const id=crypto.randomUUID();
+            try{
+              const next=addBrollOverlay(timeline,{id,assetId:asset.id,timelineStart:start,sourceStart:0,sourceEnd:end,name:asset.originalName},
+                {assets:mediaAssets.some(a=>a.id===asset.id)?mediaAssets:[...mediaAssets,asset]});
+              handleSeek(start);
+              if(preview){setTakePreview(next);setCaptionStop(start+end);setIsPlaying(true);return "Previewing the cutaway over the original dialogue.";}
+              setTakePreview(undefined);setIsPlaying(false);setCaptionStop(undefined);
+              historyRef.current.push(next);updateHistoryFlags();persistTimeline(next);setSelectedClipId(id);
+              return "Added to the B-roll track.";
+            }catch(e){return e instanceof Error ? e.message : "Could not place this shot.";}
+          }}/> : <p className="source-inspector">Add footage to create a sequence first.</p>)}
+        {sidePanel === "audio" && (timeline ? <AudioMixer key={JSON.stringify(timeline.settings.audioMix ?? null)} projectId={projectId}
+          timeline={timeline} assets={mediaAssets} locked={isAgentExecuting} onSave={audioMix=>updateSettings({audioMix})}/> :
+          <p className="source-inspector">Add video to start a sequence.</p>)}
         {sidePanel === "source" && <section className="source-inspector" aria-label="Source tools">
           {selectedSource ? <>
             <header className="source-identity">
               <h3>{selectedSource.originalName}</h3>
               <p>{[selectedSource.videoCodec?.toUpperCase(), selectedSource.width && selectedSource.height
                 ? `${selectedSource.width} × ${selectedSource.height}` : null,
-                selectedSource.frameRate && `${selectedSource.frameRate} fps`].filter(Boolean).join(" · ")}</p>
+                selectedSource.videoCodec && selectedSource.frameRate && `${selectedSource.frameRate} fps`].filter(Boolean).join(" · ")}</p>
             </header>
             <h4>Timeline placement</h4>
             <div className="source-placement">
-              <button disabled={!timeline || isAgentExecuting} onClick={() => appendSource()}>
+              <button disabled={!timeline || !selectedSource.videoCodec || isAgentExecuting} onClick={() => appendSource()}>
                 <i aria-hidden="true" className="placement-glyph append"/><span>Append to timeline</span><small>End</small>
               </button>
-              <button disabled={!timeline || isAgentExecuting} onClick={() => appendSource(undefined, true)}
+              <button disabled={!timeline || !selectedSource.videoCodec || isAgentExecuting} onClick={() => appendSource(undefined, true)}
                 title="Insert the source and shift later clips">
                 <i aria-hidden="true" className="placement-glyph insert"/><span>Insert shot</span><small>Playhead</small>
               </button>
-              <button disabled={!timeline || isAgentExecuting} onClick={coverWithBroll}
+              <button disabled={!timeline || !selectedSource.videoCodec || isAgentExecuting} onClick={coverWithBroll}
                 title="Cover the picture and retain the original dialogue">
                 <i aria-hidden="true" className="placement-glyph overlay"/><span>Add B-roll</span><small>Playhead</small>
               </button>
+              <button disabled={!timeline || !selectedSource.audioCodec || isAgentExecuting} onClick={placeMusic}>
+                <i className="placement-glyph overlay" aria-hidden="true"/><span>Add music bed</span><small>Playhead</small>
+              </button>
             </div>
+            {timeline && <button className="inspector-link" onClick={()=>setSidePanel("generate")}>Generate B-roll</button>}
+            {timeline && <button className="inspector-link" onClick={()=>setSidePanel("captions")}>Caption studio <span aria-hidden="true">→</span></button>}
             <SourceAnalysis key={selectedSource.id} projectId={projectId} assetId={selectedSource.id}
-              canAppend={!!timeline && !isAgentExecuting} onAppend={appendSource}/>
+              canAppend={!!timeline && !isAgentExecuting} onAppend={appendSource} onRemoveTake={(start,end)=>{
+                if(!timeline || isAgentExecuting)throw Error("Wait for the editor to finish.");
+                const next=removeSourceTake(timeline,selectedSource.id,start,end);
+                setIsPlaying(false);historyRef.current.push(next);updateHistoryFlags();persistTimeline(next);
+                setSelectedClipId(null);handleSeek(Math.min(currentTime,getTimelineDuration(next)));
+              }}/>
           </> : <p>Select a clip in the media bin to edit or analyze it.</p>}
         </section>}
-        {sidePanel === "effects" && <EffectLibrary settings={timeline?.settings} locked={isAgentExecuting} onChange={updateSettings}/>}
+            {sidePanel==="captions" && (timeline && captionSource ? <CaptionEditor key={captionSource.id} projectId={projectId} assetId={captionSource.id}
+              duration={captionSource.duration} playhead={currentTime} sequenceDuration={timelineDuration} settings={timeline.settings} locked={isAgentExecuting} onSave={updateSettings} selectedCue={captionSelection?.assetId===captionSource.id ? captionSelection.segmentId : undefined}
+              onCueSelect={segmentId=>setCaptionSelection({assetId:captionSource.id,segmentId})} onEndPreview={()=>setCaptionPreview(undefined)}
+              onPreview={(settings,start,end)=>{
+                const range=settings.captionStyleRanges?.at(-1);
+                if(range){setCaptionPreview(settings);handleSeek(range.start);setCaptionStop(range.end);setIsPlaying(true);return true;}
+                const tracks=timeline.tracks.filter(t=>t.enabled && !t.role && t.clips.length);
+                const dialogue=tracks.some(t=>t.type==="audio")?"audio":"video";
+                const visible=tracks.filter(t=>t.type===dialogue).flatMap(t=>t.clips)
+                  .filter(c=>c.assetId===captionSource.id && c.sourceStart<end && c.sourceEnd>start);
+                const clip=visible.find(c=>currentTime>=c.timelineStart && currentTime<c.timelineStart+c.sourceEnd-c.sourceStart) ?? visible[0];
+                if (!clip) return false;
+                setCaptionPreview(settings);
+                handleSeek(clip.timelineStart+Math.max(start,clip.sourceStart)-clip.sourceStart);
+                setCaptionStop(clip.timelineStart+Math.min(end,clip.sourceEnd)-clip.sourceStart);setIsPlaying(true);
+                return true;
+              }}/> : <p className="source-inspector">Select a dialogue source to style its captions.</p>)}
+        {(sidePanel === "effects" || sidePanel === "cut") && <>
+          <section className="clip-effects" aria-label="Clip effects">
+            {effectClip ? <>
+              <p title={effectClip.name}>{effectClip.name || assetNames[effectClip.assetId]}</p>
+              {sidePanel==="effects" && <>
+                <div className="effect-presets" role="group" aria-label="Clip effect presets">
+                  {([["Push-in","zoom",.6],["Pull-out","zoom",-.6],["Monochrome","monochrome",1],["Warmth","warmth",.5],["Vignette","vignette",.55]] as const).map(([name,key,value])=>
+                    <button key={name} type="button" disabled={isAgentExecuting} aria-pressed={effectValues[key]===value}
+                      onClick={()=>commitClipEffects({...effectValues,[key]:value})}>{name}</button>)}
+                </div>
+                <details className="effect-tuning"><summary>Adjust intensity and fades</summary>
+              {(["monochrome","warmth","contrast","vignette","zoom","fadeIn","fadeOut"] as const).map(key => {
+                const values = effectDraft ?? effectClip.effects ?? neutralClipEffects;
+                const color = !key.startsWith("fade");
+                const label = key==="zoom" ? "Pull out / push in" : key==="vignette" ? "Vignette" : key==="warmth" ? "Warmth" : key==="contrast" ? "Contrast" : color ? "Black & white strength" : key === "fadeIn" ? "Fade from black" : "Fade to black";
+                return <label key={key}><span>{label}</span><output>{color ? Math.round((values[key] ?? 0)*100)+"%" : (values[key] ?? 0).toFixed(2)+" s"}</output>
+                  <input type="range" aria-label={label} min={key==="zoom"?-1:0} max={color ? 1 : Math.min(10,effectClip.sourceEnd-effectClip.sourceStart)}
+                    step={color ? 0.01 : 0.05} value={values[key] ?? 0} disabled={isAgentExecuting}
+                    onChange={event=>setEffectDraft({...values,[key]:Number(event.target.value)})}/>
+                </label>;
+              })}</details></>}
+              {sidePanel==="cut" && (!previousShot || selectedClipInfo?.track.role) && <p>Select a cut between adjacent base-video clips.</p>}
+              {sidePanel==="cut" && !selectedClipInfo?.track.role && previousShot && <fieldset disabled={isAgentExecuting}>
+                <legend>Incoming cut</legend>
+                <label>Transition<select value={effectValues.transition ?? "cut"} onChange={e=>setEffectDraft({...effectValues,transition:e.target.value as CutTransition})}>
+                  {Object.entries(transitions).map(([kind,name])=><option key={kind} value={kind} disabled={kind!=="cut" && !cutDuration(previousShot,effectClip,kind as CutTransition)}>{name}</option>)}
+                </select></label>
+                {effectValues.transition && effectValues.transition!=="cut" && <label>Duration · {Math.min(effectValues.transitionSeconds ?? .4,transitionLimit).toFixed(2)} s
+                  <input type="range" min={0} max={transitionLimit} step=".01" value={Math.min(effectValues.transitionSeconds ?? .4,transitionLimit)} onChange={e=>setEffectDraft({...effectValues,transitionSeconds:Number(e.target.value)})}/>
+                </label>}
+                {transitionLimit>0 && <button type="button" aria-pressed={loopCut && isPlaying} onClick={()=>{
+                  const play=!(loopCut && isPlaying);
+                  setLoopCut(play);setIsPlaying(play);
+                  if(play)handleSeek(Math.max(0,effectClip.timelineStart-(effectValues.transitionSeconds ?? .4)-.4));
+                }}>{loopCut && isPlaying?"Stop cut preview":"Loop cut preview"}</button>}
+                <small>Dissolves, wipes and slides use footage before this clip's in-point. Available: {cutDuration(previousShot,effectClip,"dissolve").toFixed(2)} s.</small>
+              </fieldset>}
+              <button type="button" onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);setCompareClip(true);}}
+                onPointerUp={()=>setCompareClip(false)} onLostPointerCapture={()=>setCompareClip(false)} onBlur={()=>setCompareClip(false)}
+                onKeyDown={e=>{if(e.key===" " || e.key==="Enter"){e.preventDefault();setCompareClip(true);}}}
+                onKeyUp={()=>setCompareClip(false)}>Hold for original</button>
+              <div><button onClick={()=>effectDraft && commitClipEffects(effectDraft)} disabled={!effectDraft || isAgentExecuting}>Apply to clip</button>
+                <button disabled={!effectDraft} onClick={()=>setEffectDraft(null)}>Discard</button></div>
+            </> : <p>Select a video clip on the timeline.</p>}
+          </section>
+          {sidePanel==="effects" && <details className="sequence-library"><summary>Sequence effects</summary><EffectLibrary settings={timeline?.settings} locked={isAgentExecuting} onChange={updateSettings}/></details>}
+        </>}
         {sidePanel === "inspector" && <div className="desk-inspector">
           <h3>Sequence format</h3>
           {timeline ? <>
@@ -1118,9 +1293,11 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             <button className="agent-toggle" onClick={handleDeselect}>Deselect clip</button></> : <p>Select a clip on the timeline or in the edit index to inspect it.</p>}
         </div>}
         <div hidden={sidePanel!=="agent"}><AgentAssistantPanel selection={{playhead:currentTime, revision:timeline?.revision ?? 1,
-          sourceId:selectedAssetId, clipId:selectedClipId ?? undefined, visibleSourceIds:visibleAssets.slice(0,32).map(asset=>asset.id)}} projectId={projectId} timeline={timeline} mediaAssets={mediaAssets}
+          sourceId:captionSource?.id, captionSegmentId:captionSelection?.assetId===captionSource?.id ? captionSelection?.segmentId : undefined, clipId:selectedClipId ?? undefined, visibleSourceIds:visibleAssets.slice(0,32).map(asset=>asset.id)}} projectId={projectId} timeline={timeline} mediaAssets={mediaAssets}
           onApplyExecution={handleApplyAgentExecution} onRefreshTimeline={loadTimeline} onBeforeApprove={handleBeforeApprove}
-          onExecutionStateChange={setIsAgentExecuting} onClose={() => setIsAgentOpen(false)} /></div>
+          onExecutionStateChange={setIsAgentExecuting} onClose={closeTools} /></div>
+          </div>
+        </div>
       </aside>
       {timeline ? <div className="timeline-editor-wrapper sequence-dock">
         <TimelineToolbar
@@ -1238,6 +1415,13 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                     isFirstTrack={trackIdx === 0}
                     isLastTrack={trackIdx === timeline.tracks.length - 1}
                     onSeek={handleSeek}
+                    onCut={isAgentExecuting ? undefined : (clip,duration)=>{
+                      handleSelectClip(clip.id);setIsAgentOpen(true);setSidePanel("cut");
+                      if(duration!==undefined){
+                        const updated=setClipEffects(timeline,clip.id,{transitionSeconds:duration});
+                        historyRef.current.push(updated);updateHistoryFlags();persistTimeline(updated);
+                      }
+                    }}
                     onSelectClip={handleSelectClip}
                     onDeselect={handleDeselect}
                     onClipDragStart={handleClipDragStart}
@@ -1256,16 +1440,16 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       <header className="dock-heading"><h2>Timeline</h2><span>00:00.00</span></header>
       {error ? <div role="alert">{error} <button onClick={loadTimeline}>Retry</button></div> :
         <p>{isLoading ? "Loading timeline…" : "Import footage to assemble your first sequence."}</p>}
-      {!error && !isLoading && mediaAssets.length > 0 && <button onClick={() => handleInitializeTimeline(mediaAssets)}>Assemble timeline</button>}
+      {!error && !isLoading && mediaAssets.some(a=>a.videoCodec) && <button onClick={() => handleInitializeTimeline(mediaAssets)}>Assemble timeline</button>}
     </section>}
 
     {/* Export to MP4 Modal */}
-    <TimelineExportModal
+    {isExportModalOpen && <TimelineExportModal key={projectId}
       projectId={projectId}
       isOpen={isExportModalOpen}
       onClose={() => setIsExportModalOpen(false)}
       timeline={timeline}
-    />
+    />}
   </div>
 );
 };

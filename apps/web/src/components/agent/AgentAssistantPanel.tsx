@@ -11,6 +11,7 @@ import {
   type AgentApiError
 } from "../../api/agent";
 import { PlanReviewCard } from "./PlanReviewCard";
+import { ShortsReview } from "./ShortsReview";
 import "./agent.css";
 
 interface AgentAssistantPanelProps {
@@ -37,6 +38,7 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
   onExecutionStateChange
 }) => {
   const [autoApply, setAutoApply] = useState(false);
+  const [shortsSource,setShortsSource]=useState<MediaAsset>();
   const automaticRequest = useRef<string | null>(null);
   const applying = useRef(false);
   const [history, setHistory] = useState<AgentRequest[]>([]);
@@ -140,12 +142,18 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
   );
 
   const pending = !!activeRequest && ["queued", "processing", "executing", "awaiting_approval"].includes(activeRequest.status);
-  const busy = pending || isSubmitting || isApproving;
+  const busy = pending || isSubmitting || isApproving || !!shortsSource;
 
   const handleCreateRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanPrompt = prompt.trim();
     if (!cleanPrompt || busy || !timeline) return;
+    if (/^(?:please\s+)?(?:make|create|generate|export)\s+(?:me\s+)?(?:3|three)\s+(?:youtube\s+)?shorts(?:\s+from\s+(?:this|the selected)\s+(?:clip|video|source|recording))?[.!]?$/i.test(cleanPrompt)) {
+      const videos=mediaAssets.filter(a=>a.width>0);
+      const source=videos.find(a=>a.id===selection.sourceId) ?? (videos.length===1?videos[0]:undefined);
+      if(!source){setErrorMessage("Select the source video in the media bin first.");return;}
+      setActiveRequest(null);setErrorMessage(null);setShortsSource(source);setPrompt("");return;
+    }
 
     setIsSubmitting(true);
     setErrorMessage(null);
@@ -226,7 +234,7 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
     if (!activeRequest || activeRequest.id !== automaticRequest.current || activeRequest.status !== "awaiting_approval") return;
     automaticRequest.current = null;
     const plan = activeRequest.editingPlan ?? activeRequest.approvalPlan?.editingPlan;
-    if (plan?.planHash && timeline && plan.targetTimelineRevision === (timeline.revision ?? 1)) void handleApprove();
+    if (plan?.planHash && !plan.warnings?.length && timeline && plan.targetTimelineRevision === (timeline.revision ?? 1)) void handleApprove();
   }, [activeRequest, timeline, handleApprove]);
 
   const handleReject = async () => {
@@ -293,10 +301,11 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
           <p>{request.status.replaceAll("_", " ")} · {new Date(request.createdAt).toLocaleString()}</p>
           {request.result?.summary || request.error || request.editingPlan?.summary}
         </details>)}</div>}
-      {!activeRequest && <div className="agent-welcome"><div className="agent-emblem" aria-hidden="true">✦</div>
+      {shortsSource && <ShortsReview key={shortsSource.id} projectId={projectId} source={shortsSource} onClose={()=>setShortsSource(undefined)}/>}
+      {!activeRequest && !shortsSource && <div className="agent-welcome"><div className="agent-emblem" aria-hidden="true">✦</div>
         <h3>Direct the edit.</h3>
         <p>{timeline ? "Give the agent a change to make on this timeline." : "Import footage to start giving editing commands."}</p>
-        {timeline && <div className="prompt-options">{["Trim the first two seconds", "Split the first clip at five seconds"].map(example =>
+        {timeline && <div className="prompt-options">{["Trim the first two seconds", "Split the first clip at five seconds", "Create three Shorts"].map(example =>
           <button type="button" key={example} onClick={() => setPrompt(example)}>{example}</button>)}</div>}
       </div>}
       {activeRequest && <p className="agent-command">{activeRequest.prompt}</p>}
@@ -387,7 +396,7 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
           <div>
             <strong>{activeRequest.executionReceipt ? "Edits applied. " : "Agent finished. "}</strong>{activeRequest.result?.summary}
             {activeRequest.executionReceipt && (
-              <span style={{ display: "block", fontSize: "0.75rem", color: "#a7f3d0", marginTop: "0.25rem" }}>
+              <span style={{ display: "block", fontSize: "0.75rem", color: "#226651", marginTop: "0.25rem" }}>
                 Committed Revision: {activeRequest.executionReceipt.committedTimelineRevision} • Execution ID: {activeRequest.executionReceipt.executionId.slice(0, 8)}
               </span>
             )}
@@ -404,7 +413,7 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
 
       {/* Status: Canceled / Rejected */}
       {activeRequest && activeRequest.status === "canceled" && (
-        <div className="agent-status-banner" style={{ backgroundColor: "#1e293b", color: "#94a3b8" }}>
+        <div className="agent-status-banner" style={{ backgroundColor: "#eef3f6", color: "#435767" }}>
           <div>
             🚫 Plan was rejected or request was canceled. No timeline changes were made.
           </div>

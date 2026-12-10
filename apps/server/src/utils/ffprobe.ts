@@ -55,6 +55,7 @@ export async function checkFFprobeAvailable(): Promise<boolean> {
 }
 
 interface FFprobeStream {
+  disposition?: {attached_pic?:number};
   codec_type?: string;
   codec_name?: string;
   width?: number;
@@ -79,7 +80,7 @@ interface FFprobeOutput {
   format?: FFprobeFormat;
 }
 
-export async function inspectVideo(filePath: string): Promise<FFprobeMetadata> {
+export async function inspectVideo(filePath: string, allowAudioOnly = false): Promise<FFprobeMetadata> {
   const binary = getFFprobePath();
 
   const isAvailable = await checkFFprobeAvailable();
@@ -136,10 +137,10 @@ export async function inspectVideo(filePath: string): Promise<FFprobeMetadata> {
       }
 
       const streams = parsed.streams || [];
-      const videoStream = streams.find((s) => s.codec_type === "video");
+      const videoStream = streams.find((s) => s.codec_type === "video" && !s.disposition?.attached_pic);
       const audioStream = streams.find((s) => s.codec_type === "audio");
 
-      if (!videoStream) {
+      if (!videoStream && !(allowAudioOnly && audioStream)) {
         return reject(
           new Error("The uploaded file does not contain a valid video stream (audio-only or non-video files are not supported).")
         );
@@ -149,7 +150,7 @@ export async function inspectVideo(filePath: string): Promise<FFprobeMetadata> {
       let duration = 0;
       if (parsed.format?.duration) {
         duration = parseFloat(parsed.format.duration);
-      } else if (videoStream.duration) {
+      } else if (videoStream?.duration) {
         duration = parseFloat(videoStream.duration);
       }
 
@@ -172,7 +173,7 @@ export async function inspectVideo(filePath: string): Promise<FFprobeMetadata> {
       }
 
       // Calculate frame rate
-      let frameRate = videoStream.avg_frame_rate || videoStream.r_frame_rate || "unknown";
+      let frameRate = videoStream?.avg_frame_rate || videoStream?.r_frame_rate || "unknown";
       if (frameRate.includes("/")) {
         const [numStr, denStr] = frameRate.split("/");
         const num = parseFloat(numStr);
@@ -184,10 +185,10 @@ export async function inspectVideo(filePath: string): Promise<FFprobeMetadata> {
 
       resolve({
         duration: Math.round(duration * 100) / 100, // round to 2 decimal places
-        width: videoStream.width || 0,
-        height: videoStream.height || 0,
+        width: videoStream?.width || 0,
+        height: videoStream?.height || 0,
         frameRate,
-        videoCodec: videoStream.codec_name || "unknown",
+        videoCodec: videoStream ? videoStream.codec_name || "unknown" : "",
         audioCodec: audioStream?.codec_name || null,
         format: parsed.format?.format_name || "unknown",
         fileSize

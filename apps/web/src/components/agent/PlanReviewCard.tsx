@@ -29,7 +29,7 @@ export const PlanReviewCard: React.FC<PlanReviewCardProps> = ({
     <div className="plan-review-card" data-testid="plan-review-card">
       <div className="plan-header-row">
         <div>
-          <div className="plan-summary-text">{plan.summary}</div>
+          <div className="plan-summary-text">{plan.operations.some(op => op.type === "add_floating_captions" || op.type === "edit_caption") ? "Review timeline and caption changes" : plan.summary}</div>
           <div style={{ fontSize: "0.78rem", color: "#94a3b8", marginTop: "0.2rem" }}>
             {plan.operations.length} proposed operation{plan.operations.length === 1 ? "" : "s"} • Request #{plan.requestId.slice(0, 8)}
           </div>

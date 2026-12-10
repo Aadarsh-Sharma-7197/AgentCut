@@ -83,7 +83,9 @@ export function validateRenderPlan(plan: RenderPlan): RenderPlanValidationResult
   }
 
   // 5c. Multi-track audio mixing overlap check across enabled audio tracks
-  const sortedAudioClips = [...plan.audioClips].sort((a, b) => a.timelineStart - b.timelineStart);
+  const musicTracks = new Set(enabledTracks.filter(t => t.role === "music").map(t => t.trackId));
+  if (musicTracks.size > 1) errors.push("Enable one music track at a time.");
+  const sortedAudioClips = plan.audioClips.filter(c=>!musicTracks.has(c.trackId)).sort((a, b) => a.timelineStart - b.timelineStart);
   for (let i = 0; i < sortedAudioClips.length - 1; i++) {
     const current = sortedAudioClips[i];
     const next = sortedAudioClips[i + 1];

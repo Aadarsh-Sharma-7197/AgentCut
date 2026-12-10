@@ -4,6 +4,7 @@ import { App } from "./App";
 import "./index.css";
 import "./studio.css";
 import "./components/timeline/editing-desk.css";
+import "./styles/interface.css";
 
 const rootElement = document.getElementById("root");
 if (rootElement) {

@@ -29,6 +29,10 @@ exports/
 temp/
 thumbnails/
 proxies/
+.shorts-work/
+.project2-review.jpg
+.vercel/
+client_secret_*.json
 
 # OS files
 .DS_Store
