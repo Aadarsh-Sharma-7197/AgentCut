@@ -238,6 +238,33 @@ export async function sendRequestToWorker(req: any, timeoutMs = 300000): Promise
     if (mockRes) return mockRes;
   }
 
+  const binding = process.env.TRANSCRIPTION_WORKER_URL;
+  if (binding) {
+    const url = new URL(binding);
+    url.pathname = url.pathname.replace(/\/$/, "") + "/" + req.type;
+    let body: Blob | undefined;
+    if (req.type === "transcribe") {
+      body = await fs.openAsBlob(req.audio_path, { type: "audio/wav" });
+      if (body.size > 4 * 1024 * 1024) {
+        throw new Error("The bound transcription service accepts WAV inputs up to 4 MiB.");
+      }
+      for (const key of ["model_name", "language", "device", "compute_type", "word_timestamps"]) {
+        if (req[key] != null) url.searchParams.set(key, String(req[key]));
+      }
+    } else if (!["ping", "probe"].includes(req.type)) {
+      throw new Error("Unsupported internal worker operation.");
+    }
+    const response = await fetch(url, {
+      method: "POST",
+      body,
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error"
+    });
+    if (!response.ok) throw new Error(`Transcription service returned HTTP ${response.status}.`);
+    const payload = (await response.json()) as Record<string, unknown>;
+    return { ...payload, id: req.id };
+  }
+
   await ensureWorkerRunning();
 
   if (!workerProcess || !workerProcess.stdin || workerProcess.killed) {
@@ -287,7 +314,7 @@ export async function executeWorkerTranscription(options: {
   wordTimestamps?: boolean;
 }): Promise<WorkerTranscribeResult> {
   const reqId = `tx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const downloadRoot = getWhisperModelsDir();
+  const downloadRoot = process.env.TRANSCRIPTION_WORKER_URL ? undefined : getWhisperModelsDir();
 
   const req = {
     id: reqId,
