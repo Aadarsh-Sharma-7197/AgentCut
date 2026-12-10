@@ -5,8 +5,8 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import { getWhisperModelsDir } from "../config/storage.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __filename = typeof import.meta?.url === "string" && import.meta.url ? fileURLToPath(import.meta.url) : "";
+const __dirname = __filename ? path.dirname(__filename) : process.cwd();
 
 interface PendingRequest {
   resolve: (value: any) => void;

@@ -5,7 +5,7 @@
       "root": "apps/server",
       "framework": "express",
       "entrypoint": "src/vercel.ts",
-      "buildCommand": "npm run build -w @agentcut/shared && npm run build -w @agentcut/server",
+      "buildCommand": "npm run build -w @agentcut/shared",
       "bindings": [
         { "type": "service", "service": "transcription-worker", "format": "url", "env": "TRANSCRIPTION_WORKER_URL" }
       ]
