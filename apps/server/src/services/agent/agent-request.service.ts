@@ -12,8 +12,11 @@ import {
   type ExecutionReceipt,
   type Timeline,
   type TranscriptData,
-  executeEditingPlan, resolveCaption, captionStyleAt,
+  type ProtectedRange,
+  type ProposedOperation,
+  executeEditingPlan, resolveCaption, captionStyleAt, deriveShortsFromEditedTimeline,
   findActiveVideoClipAtTime,
+  planRequiresExplicitReview,
   AGENT_SAFETY_LIMITS,
   isValidAgentStatusTransition
 } from "@agentcut/shared";
@@ -23,6 +26,7 @@ import {
   toAgentRequestDTO
 } from "../../models/agent-request.model.js";
 import { getProjectById } from "../project.service.js";
+import { publishProjectEvent } from "../../queues/events.js";
 import {
   AgentValidationError,
   AgentNotFoundError,
@@ -224,12 +228,31 @@ export async function createAgentRequest(
     const sources = new Map(assets.map(asset => [asset.id, {id:asset.id, name:asset.originalName.slice(0,200), duration:asset.duration}]));
     const shot = findActiveVideoClipAtTime({...timeline, tracks:timeline.tracks.filter(t => t.role !== "broll")}, sel.playhead);
     const selectedClip=timeline.tracks.flatMap(t=>t.clips).find(c=>c.id===sel.clipId);
-    editor = {
+      const selectedMotion = sel.selectedMotionId
+        ? timeline.settings.motionItems?.find((m) => m.id === sel.selectedMotionId)
+        : undefined;
+      const derivedRange = sel.selectedTimelineRange
+        ?? (selectedClip ? { start: selectedClip.timelineStart, end: selectedClip.timelineStart + (selectedClip.sourceEnd - selectedClip.sourceStart) }
+          : selectedMotion ? { start: selectedMotion.start, end: selectedMotion.start + selectedMotion.duration }
+          : undefined);
+      editor = {
       captionStyle:timeline.settings.captionStyle,
       playhead:sel.playhead, revision:sel.revision, selectedSource:sources.get(sel.sourceId ?? "") ?? null,
       selectedClipId:selectedClip?.id ?? null,
       selectedClipRange:selectedClip && {timelineStart:selectedClip.timelineStart,timelineEnd:selectedClip.timelineStart+selectedClip.sourceEnd-selectedClip.sourceStart},
       underlyingShot:shot ? {id:shot.clip.id, assetId:shot.clip.assetId, end:shot.clipTimelineEnd} : null,
+      ...(selectedMotion ? { selectedMotionItem: selectedMotion } : {}),
+      ...(derivedRange ? { selectedTimelineRange: derivedRange } : {}),
+      ...(timeline.settings.protectedRanges?.length ? { protectedRanges: timeline.settings.protectedRanges } : {}),
+      ...(timeline.settings.motionItems?.length ? {
+        motionItems: timeline.settings.motionItems.map((m) => ({
+          id: m.id,
+          preset: m.preset,
+          start: m.start,
+          duration: m.duration,
+          text: m.text
+        }))
+      } : {}),
       mediaBin:sel.visibleSourceIds.flatMap(id => sources.get(id) ?? [])
     };
     if (editor.selectedSource) {
@@ -592,7 +615,16 @@ export async function transitionAgentRequestStatus(
     throw new AgentStateTransitionError(refreshed?.status ?? "unknown", targetStatus);
   }
 
-  return toAgentRequestDTO(result);
+  const dto = toAgentRequestDTO(result);
+  await publishProjectEvent({
+    type: "agent:update",
+    projectId: dto.projectId,
+    requestId: dto.id,
+    status: dto.status,
+    error: dto.error
+  });
+
+  return dto;
 }
 
 /**
@@ -726,6 +758,53 @@ export async function executeAgentRequest(
         targetTimelineRevision,
         status: "proposed"
       };
+      if (liveTimeline && (liveTimeline.revision ?? 1) === targetTimelineRevision &&
+          /\b(?:three|3)\s+(?:youtube\s+)?shorts\b/i.test(doc.prompt)) {
+        const assets = await getMediaAssetsByProject(projectId);
+        const sourceIds = new Set(liveTimeline.tracks.flatMap(track => track.clips.map(clip => clip.assetId)));
+        for (const operation of basePlan.operations) {
+          if (operation.assetId) sourceIds.add(operation.assetId);
+        }
+        const transcripts = new Map<string, TranscriptData>();
+        await Promise.all([...sourceIds].map(async assetId => {
+          const result = await getTranscriptionWithTranscript(projectId, assetId);
+          if (result?.transcript) transcripts.set(assetId, result.transcript);
+        }));
+        const predict = (operations: AgentEditingPlan["operations"]) => {
+          const preview = executeEditingPlan(liveTimeline, { ...basePlan, operations }, { assets, transcripts });
+          return preview.success ? deriveShortsFromEditedTimeline(preview.timeline, transcripts) : undefined;
+        };
+        let predicted = predict(basePlan.operations);
+        let preflight = "Shorts preflight could not simulate these timeline edits. Review the operations before applying them.";
+        if (predicted) {
+          const before = deriveShortsFromEditedTimeline(liveTimeline, transcripts).shorts.length;
+          const skipped: string[] = [];
+          // Remove a cut only when the remaining plan still validates and recovers a distinct Short.
+          for (const operation of basePlan.operations) {
+            if (predicted.shorts.length >= before || basePlan.operations.length <= 1) break;
+            if (!["trim_clip", "delete_clip", "remove_silence"].includes(operation.type)) continue;
+            const remaining = basePlan.operations.filter(candidate => candidate.id !== operation.id);
+            const alternative = predict(remaining);
+            if (alternative && alternative.shorts.length > predicted.shorts.length) {
+              basePlan.operations = remaining;
+              predicted = alternative;
+              skipped.push(operation.description);
+            }
+          }
+          const after = predicted.shorts.length;
+          preflight = `Shorts preflight found ${after} of 3 distinct portrait cuts after the proposed edits.`;
+          if (before > after) preflight += ` The existing master supports ${before}.`;
+          if (skipped.length) {
+            basePlan.summary = "Review the adjusted master edit and available Shorts";
+            preflight += ` Skipped cuts to preserve distinct moments: ${skipped.join("; ")}.`;
+          }
+          if (predicted.limitationReason) preflight += ` ${predicted.limitationReason}`;
+        }
+        basePlan.warnings = [
+          ...(basePlan.warnings ?? []).filter(warning => !/\bshorts\b.*\b(?:derive|derived|shorts studio)\b/i.test(warning)),
+          preflight
+        ];
+      }
       const planHash = computePlanHash({
         requestId,
         projectId,
@@ -763,6 +842,128 @@ export async function executeAgentRequest(
 export interface ApprovePlanInput {
   planHash: string;
   expectedTimelineRevision: number;
+  autoApproved?: boolean;
+}
+
+/**
+ * Verifies that none of the proposed timeline/motion/caption changes violate protected timeline ranges.
+ * Checks both source intervals (before) and destination intervals (after) including partial overlaps.
+ */
+export function assertProtectedRangesNotViolated(
+  beforeTimeline: Timeline,
+  afterTimeline: Timeline,
+  operations: readonly ProposedOperation[],
+  extraProtectedRanges: readonly ProtectedRange[] = []
+): void {
+  const ranges: ProtectedRange[] = [
+    ...(beforeTimeline.settings.protectedRanges ?? []),
+    ...extraProtectedRanges
+  ];
+  if (ranges.length === 0) return;
+
+  const overlaps = (start: number, end: number, r: ProtectedRange) =>
+    start < r.timelineEnd - 0.001 && end > r.timelineStart + 0.001;
+
+  // Map clips before & after
+  const beforeClips = new Map<string, { trackType: string; role?: string; start: number; end: number; srcStart: number; srcEnd: number; effects: string }>();
+  for (const t of beforeTimeline.tracks) {
+    for (const c of t.clips) {
+      beforeClips.set(c.id, {
+        trackType: t.type,
+        role: t.role,
+        start: c.timelineStart,
+        end: c.timelineStart + (c.sourceEnd - c.sourceStart),
+        srcStart: c.sourceStart,
+        srcEnd: c.sourceEnd,
+        effects: JSON.stringify(c.effects ?? {})
+      });
+    }
+  }
+  const afterClips = new Map<string, { trackType: string; role?: string; start: number; end: number; srcStart: number; srcEnd: number; effects: string }>();
+  for (const t of afterTimeline.tracks) {
+    for (const c of t.clips) {
+      afterClips.set(c.id, {
+        trackType: t.type,
+        role: t.role,
+        start: c.timelineStart,
+        end: c.timelineStart + (c.sourceEnd - c.sourceStart),
+        srcStart: c.sourceStart,
+        srcEnd: c.sourceEnd,
+        effects: JSON.stringify(c.effects ?? {})
+      });
+    }
+  }
+
+  for (const r of ranges) {
+    // 1. Existing clips touching locked range must not be deleted, moved, trimmed, or modified
+    for (const [clipId, b] of beforeClips.entries()) {
+      if (!overlaps(b.start, b.end, r)) continue;
+      const a = afterClips.get(clipId);
+      if (!a) {
+        throw new AgentValidationError(
+          `Locked timeline range [${r.timelineStart.toFixed(2)}s–${r.timelineEnd.toFixed(2)}s] prevents deleting or replacing clip '${clipId}'.`
+        );
+      }
+      if (
+        Math.abs(a.start - b.start) > 0.005 ||
+        Math.abs(a.end - b.end) > 0.005 ||
+        Math.abs(a.srcStart - b.srcStart) > 0.005 ||
+        Math.abs(a.srcEnd - b.srcEnd) > 0.005 ||
+        (r.lockEffects !== false && a.effects !== b.effects)
+      ) {
+        throw new AgentValidationError(
+          `Locked timeline range [${r.timelineStart.toFixed(2)}s–${r.timelineEnd.toFixed(2)}s] prevents modifying clip '${clipId}'.`
+        );
+      }
+    }
+
+    // 2. New or moved clips must not enter a locked range
+    for (const [clipId, a] of afterClips.entries()) {
+      if (!overlaps(a.start, a.end, r)) continue;
+      const b = beforeClips.get(clipId);
+      if (!b || !overlaps(b.start, b.end, r)) {
+        throw new AgentValidationError(
+          `Proposed destination of clip '${clipId}' overlaps locked timeline range [${r.timelineStart.toFixed(2)}s–${r.timelineEnd.toFixed(2)}s].`
+        );
+      }
+    }
+
+    // 3. Motion items overlapping locked range (before or after) must remain unchanged
+    const beforeMotions = new Map((beforeTimeline.settings.motionItems ?? []).map((m) => [m.id, m]));
+    const afterMotions = new Map((afterTimeline.settings.motionItems ?? []).map((m) => [m.id, m]));
+    for (const [id, bm] of beforeMotions.entries()) {
+      if (!overlaps(bm.start, bm.start + bm.duration, r)) continue;
+      const am = afterMotions.get(id);
+      if (!am || JSON.stringify(am) !== JSON.stringify(bm)) {
+        throw new AgentValidationError(
+          `Locked timeline range [${r.timelineStart.toFixed(2)}s–${r.timelineEnd.toFixed(2)}s] protects motion graphic '${bm.text}'.`
+        );
+      }
+    }
+    for (const [id, am] of afterMotions.entries()) {
+      if (!overlaps(am.start, am.start + am.duration, r)) continue;
+      const bm = beforeMotions.get(id);
+      if (!bm) {
+        throw new AgentValidationError(
+          `Proposed motion graphic '${am.text}' overlaps locked timeline range [${r.timelineStart.toFixed(2)}s–${r.timelineEnd.toFixed(2)}s].`
+        );
+      }
+    }
+
+    // 4. Range-level caption/operation edits targeting locked ranges
+    if (r.lockCaptions !== false) {
+      for (const op of operations) {
+        if ((op.type === "add_floating_captions" || op.type === "edit_caption") && op.timeRange?.timelineStart !== undefined) {
+          const end = op.timeRange.timelineEnd ?? op.timeRange.timelineStart + 0.5;
+          if (overlaps(op.timeRange.timelineStart, end, r)) {
+            throw new AgentValidationError(
+              `Locked timeline range [${r.timelineStart.toFixed(2)}s–${r.timelineEnd.toFixed(2)}s] protects captions in this interval.`
+            );
+          }
+        }
+      }
+    }
+  }
 }
 
 export interface ExecutionResultResponse {
@@ -784,7 +985,7 @@ async function markExecutionFailed(
     error: errorMessage
   };
 
-  await collection.updateOne(
+  const updated = await collection.findOneAndUpdate(
     { requestId, status: "executing" },
     {
       $set: {
@@ -803,8 +1004,18 @@ async function markExecutionFailed(
           data: { executionId: receipt.executionId, error: errorMessage }
         }
       }
-    }
+    },
+    { returnDocument: "after" }
   );
+  if (updated) {
+    await publishProjectEvent({
+      type: "agent:update",
+      projectId: updated.projectId,
+      requestId,
+      status: "failed",
+      error: errorMessage
+    });
+  }
 }
 
 /**
@@ -899,6 +1110,18 @@ export async function approveAgentRequest(
     });
   }
 
+  // Enforce explicit review policy on server boundary when client reports auto-approval
+  if (input.autoApproved) {
+    const preCheckTimeline = await getTimelineByProject(projectId);
+    const reviewGate = planRequiresExplicitReview(plan.operations, preCheckTimeline);
+    if (reviewGate.required) {
+      throw new RequestNotApprovableError(
+        doc.status,
+        reviewGate.reason || "This editing plan requires explicit user review and cannot be auto-approved."
+      );
+    }
+  }
+
   // Atomic Claim: lock request into "executing" state
   const executionId = crypto.randomUUID();
   const claimTime = new Date();
@@ -945,6 +1168,13 @@ export async function approveAgentRequest(
     throw new RequestNotApprovableError(fresh?.status ?? "unknown");
   }
 
+  await publishProjectEvent({
+    type: "agent:update",
+    projectId,
+    requestId,
+    status: "executing"
+  });
+
   const abortController = new AbortController();
   activeControllers.set(requestId, abortController);
 
@@ -986,7 +1216,36 @@ export async function approveAgentRequest(
       throw err;
     }
 
-    // 3. Commit modified timeline to MongoDB with CAS revision increment and execution evidence
+    // Verify no protected/locked timeline ranges were modified or entered
+    try {
+      assertProtectedRangesNotViolated(liveTimeline, execResult.timeline, plan.operations);
+    } catch (lockErr) {
+      const msg = lockErr instanceof Error ? lockErr.message : String(lockErr);
+      await markExecutionFailed(requestId, claimReceipt, msg);
+      throw lockErr;
+    }
+
+    // 3. Save pre-edit timeline version snapshot, then commit modified timeline via CAS
+    try {
+      await getDB()
+        .collection("timeline_versions")
+        .updateOne(
+          { projectId, revision: currentLiveRevision },
+          {
+            $setOnInsert: {
+              projectId,
+              revision: currentLiveRevision,
+              timeline: liveTimeline,
+              label: `Before agent edit (${executionId.slice(0, 8)})`,
+              createdAt: new Date()
+            }
+          },
+          { upsert: true }
+        );
+    } catch {
+      // Version snapshot is best-effort; do not block CAS execution if insert fails
+    }
+
     let committedTimeline: Timeline;
     try {
       committedTimeline = await saveTimelineCAS(
@@ -1049,6 +1308,13 @@ export async function approveAgentRequest(
       },
       { returnDocument: "after" }
     );
+
+    await publishProjectEvent({
+      type: "agent:update",
+      projectId,
+      requestId,
+      status: "completed"
+    });
 
     return {
       request: toAgentRequestDTO(finalDoc ?? claimResult),
@@ -1120,6 +1386,15 @@ export async function rejectAgentRequest(
     },
     { returnDocument: "after" }
   );
+
+  if (result) {
+    await publishProjectEvent({
+      type: "agent:update",
+      projectId,
+      requestId,
+      status: "canceled"
+    });
+  }
 
   if (!result) {
     const fresh = await collection.findOne({ requestId });

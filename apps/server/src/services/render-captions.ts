@@ -1,4 +1,4 @@
-import { captionEntrance, captionStyleAt, validStyleRange, type CaptionStyleRange, validStylePatch, type CaptionStyle, resolveCaption, type CaptionEdit, type RenderClip, type TranscriptData } from "@agentcut/shared";
+import { captionEntrance, captionStyleAt, validStyleRange, type CaptionStyleRange, validStylePatch, type CaptionStyle, resolveCaption, segmentCaptionPhrases, type CaptionEdit, type RenderClip, type TranscriptData } from "@agentcut/shared";
 
 function timestamp(seconds: number): string {
   const ms = Math.round(seconds * 1000);
@@ -13,9 +13,28 @@ function captionCues(clips: RenderClip[], transcripts: Map<string, TranscriptDat
     for (const segment of transcripts.get(clip.assetId)?.segments ?? []) {
       const cue = resolveCaption(segment, byId.get(segment.id), clip.sourceStart, clip.sourceEnd);
       if (cue) {
-        const offset = clip.timelineStart-clip.sourceStart;
-        cues.push({start:offset+cue.start,end:offset+cue.end,text:cue.text,style:byId.get(segment.id)?.style,
-          words:cue.words?.map(w=>({word:w.word.trim(),start:offset+Math.max(cue.start,w.start),end:offset+Math.min(cue.end,w.end)}))});
+        const offset = clip.timelineStart - clip.sourceStart;
+        const cueStyle = byId.get(segment.id)?.style;
+        const mappedWords = cue.words?.map((w) => ({
+          word: w.word.trim(),
+          start: offset + Math.max(cue.start, w.start),
+          end: offset + Math.min(cue.end, w.end)
+        }));
+        const phrases = segmentCaptionPhrases({
+          start: offset + cue.start,
+          end: offset + cue.end,
+          text: cue.text,
+          ...(mappedWords ? { words: mappedWords } : {})
+        });
+        for (const p of phrases) {
+          cues.push({
+            start: p.start,
+            end: p.end,
+            text: p.text,
+            style: cueStyle,
+            ...(p.words ? { words: p.words } : {})
+          });
+        }
       }
     }
   }
@@ -66,8 +85,15 @@ export function buildFloatingCaptions(clips: RenderClip[], transcripts: Map<stri
         const position = entrance==="rise" && remaining ? `\\move(${x},${y+Math.round(size*.55*(1-progress))},${x},${y},0,${remaining})` : `\\pos(${x},${y})`;
         const pop = entrance==="pop" && remaining ? `\\fscx${scale}\\fscy${scale}\\t(0,${remaining},\\fscx100\\fscy100)` : "";
         const base = `{${position}${pop}\\fn${style.font}\\fs${size.toFixed(2)}\\1c${assColor(style.color)}\\bord${(size*style.outline/100).toFixed(2)}}`;
-        const phrase = words ? words.map(w=>times[i]>=w.start && times[i]<w.end
-          ? `{\\1c${assColor(style.accent)}}${safeText(w.word)}{\\1c${assColor(style.color)}}` : safeText(w.word)).join(" ") : safeText(cue.text);
+        const linesArr = cue.text.split("\n");
+        const line1WordCount = linesArr.length > 1 ? linesArr[0].trim().split(/\s+/).length : Infinity;
+        const phrase = words ? words.map((w, idx) => {
+          const sep = idx === 0 ? "" : (idx === line1WordCount ? "\\N" : " ");
+          const tok = times[i] >= w.start && times[i] < w.end
+            ? `{\\1c${assColor(style.accent)}}${safeText(w.word)}{\\1c${assColor(style.color)}}`
+            : safeText(w.word);
+          return `${sep}${tok}`;
+        }).join("") : safeText(cue.text).replace(/\r?\n/g, "\\N");
         lines.push(`Dialogue: 0,${start},${end},${style.background?"Box":"Default"},,0,0,0,,${base}${phrase}`);
       }
     }

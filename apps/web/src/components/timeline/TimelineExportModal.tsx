@@ -9,12 +9,17 @@ import {
   getRenderJobDownloadUrl
 } from "../../api/render";
 import { formatTimeCode } from "../../utils/timelineCalculations";
+import { useProjectEvents } from "../../hooks/useProjectEvents";
+
+import { exportProjectShortApi } from "../../api/shorts";
 
 interface TimelineExportModalProps {
   projectId: string;
   isOpen: boolean;
   onClose: () => void;
   timeline: Timeline | null;
+  shortId?: string;
+  shortTitle?: string;
 }
 
 function isActive(job: RenderJob | null) {
@@ -25,7 +30,9 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
   projectId,
   isOpen,
   onClose,
-  timeline
+  timeline,
+  shortId,
+  shortTitle
 }) => {
   const [isValidating, setIsValidating] = useState<boolean>(true);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
@@ -52,6 +59,33 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
   const jobId = currentJob?.id;
   const rendering = isActive(currentJob);
 
+  const { connected: wsConnected } = useProjectEvents(
+    projectId,
+    (event) => {
+      if (event.type !== "render:update") return;
+      if (jobId && event.jobId === jobId) {
+        setCurrentJob((prev) =>
+          prev && prev.id === jobId
+            ? {
+                ...prev,
+                status: event.status,
+                progress: event.progress,
+                error: event.error ?? prev.error
+              }
+            : prev
+        );
+        if (!["queued", "validating", "rendering"].includes(event.status)) {
+          void getRenderJobApi(projectId, jobId)
+            .then((updated) => setCurrentJob(updated))
+            .catch(() => {});
+        }
+      } else if (!jobId) {
+        setHistoryAttempt((v) => v + 1);
+      }
+    },
+    isOpen
+  );
+
   useEffect(() => {
     if (!isOpen || jobId) return;
     let disposed = false;
@@ -62,14 +96,21 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
         if (disposed) return;
         setRecent(jobs);
         setHistoryError(false);
-        if (jobs.some(isActive)) timer = setTimeout(refresh, 5000);
+        if (!wsConnected && jobs.some(isActive)) timer = setTimeout(refresh, 5000);
       } catch {
         if (!disposed) setHistoryError(true);
       }
     }
     void refresh();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [isOpen, projectId, jobId, historyAttempt]);
+  }, [isOpen, projectId, jobId, historyAttempt, wsConnected]);
+
+  useEffect(() => {
+    if (!isOpen || !jobId || !wsConnected || !rendering) return;
+    void getRenderJobApi(projectId, jobId)
+      .then((updated) => setCurrentJob(updated))
+      .catch(() => {});
+  }, [isOpen, projectId, jobId, wsConnected, rendering]);
 
   useEffect(() => {
     if (!isOpen || jobId) return;
@@ -106,11 +147,13 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
         if (disposed) return;
         setPollError(true);
       }
-      timer = setTimeout(refresh, 1500);
+      if (!wsConnected) {
+        timer = setTimeout(refresh, 2500);
+      }
     }
     void refresh();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [isOpen, projectId, jobId, rendering]);
+  }, [isOpen, projectId, jobId, rendering, wsConnected]);
 
   const downloadCaptions = async () => {
     if (!timeline || downloadingCaptions) return;
@@ -139,13 +182,18 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
     }
   };
   const handleStartRender = async () => {
-    if (isSubmitting || isValidating || validationErrors.length > 0) return;
+    if (isSubmitting || (!shortId && (isValidating || validationErrors.length > 0))) return;
     setIsSubmitting(true);
     setErrorMessage(null);
 
     try {
-      const job = await createRenderJobApi(projectId, { outputConfig: { includeCaptions, dipToBlack, slowPushIn } });
-      setCurrentJob(job);
+      if (shortId) {
+        const { job } = await exportProjectShortApi(projectId, shortId);
+        setCurrentJob(job);
+      } else {
+        const job = await createRenderJobApi(projectId, { outputConfig: { includeCaptions, dipToBlack, slowPushIn } });
+        setCurrentJob(job);
+      }
     } catch (err) {
       setErrorMessage((err as Error).message || "Failed to enqueue render job.");
     } finally {
@@ -191,7 +239,7 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
           <div className="export-modal-title-group">
             <span className="export-modal-icon">🎬</span>
             <h3 id="export-modal-title" className="export-modal-title">
-              Export Timeline to MP4
+              {shortId ? `Export ${shortTitle || "Short"} (9:16 MP4)` : "Export Timeline to MP4"}
             </h3>
           </div>
           <button
@@ -298,9 +346,22 @@ export const TimelineExportModal: React.FC<TimelineExportModalProps> = ({
                   <div className="export-failure-msg">
                     <strong>Rendering Error:</strong> {currentJob.error || "Unknown rendering failure."}
                   </div>
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={handleReset}>
-                    🔄 Try Again
-                  </button>
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={isSubmitting}
+                      onClick={() => {
+                        setCurrentJob(null);
+                        void handleStartRender();
+                      }}
+                    >
+                      ⚡ Retry Export
+                    </button>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={handleReset}>
+                      🔄 Export Settings
+                    </button>
+                  </div>
                 </div>
               )}
 

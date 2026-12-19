@@ -17,17 +17,24 @@ export async function checkLongSource({data,request,projectId,directory,ffmpeg})
   ffmpeg("-f","concat","-safe","1","-i",list,"-c","copy",filename);
   // A valid MP4 free-space atom makes the fixture exercise multiple upload chunks.
   const padding=Buffer.alloc(4*1024*1024);padding.writeUInt32BE(padding.length);padding.write("free",4);appendFileSync(filename,padding);
-  const bytes=readFileSync(filename),chunk=4*1024*1024,parts=[];
-  for(let i=0;i<bytes.length;i+=chunk)parts.push(bytes.subarray(i,i+chunk));
-  const manifest={name,size:bytes.length,mime:"video/mp4",hashes:parts.map(p=>createHash("sha256").update(p).digest("hex"))};
+  const bytes=readFileSync(filename);
   const root="/api/projects/"+projectId+"/media/uploads";
-  const initial=await (await request(root,"POST",manifest)).json();
-  async function put(i) {await request(root+"/"+initial.id+"/"+i,"PUT",parts[i]);}
-  await put(0);
-  const resumed=await (await request(root,"POST",manifest)).json();
-  assert.equal(resumed.id,initial.id);assert.deepEqual(resumed.received,[0]);
-  for(let i=1;i<parts.length;i++)await put(i);
-  const asset=await data(root+"/"+initial.id+"/finish","POST",{});
+  const manifest={name,size:bytes.length,mimeType:"video/mp4",fingerprint:`long-${bytes.length}`};
+  const initial=await data(root,"POST",manifest);
+  const partBytes=initial.partBytes;
+  async function putPart(pn){
+    const presign=await data(`${root}/${initial.uploadId}/parts/${pn}/presign`,"POST",{});
+    const slice=bytes.subarray((pn-1)*partBytes,Math.min(bytes.length,pn*partBytes));
+    const putRes=await fetch(presign.presignedUrl,{method:"PUT",headers:presign.headers,body:slice});
+    assert(putRes.ok,`Multipart PUT part ${pn} failed: ${putRes.status}`);
+    await data(`${root}/${initial.uploadId}/parts/${pn}`,"POST",{size:slice.length});
+  }
+  await putPart(1);
+  const resumed=await data(root,"POST",manifest);
+  assert.equal(resumed.uploadId,initial.uploadId);
+  assert.deepEqual(resumed.uploadedParts,[1]);
+  for(let pn=2;pn<=initial.totalParts;pn++)await putPart(pn);
+  const asset=await data(root+"/"+initial.uploadId+"/complete","POST",{});
   assert(Math.abs(asset.duration-10800)<1);
   const base="/api/projects/"+projectId+"/media/"+asset.id;
   async function wait(route) {

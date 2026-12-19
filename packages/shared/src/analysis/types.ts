@@ -203,6 +203,66 @@ export interface IntelligenceAggregatedDurations {
   silenceCoverageRatio: number;
 }
 
+export type SpeakerDiarizationStatus = "queued" | "processing" | "completed" | "failed";
+export type SpeakerAssignmentState = "assigned" | "uncertain" | "overlap" | "quiet";
+
+export interface SpeakerDiarizationSegment {
+  segmentId: number;
+  start: number;
+  end: number;
+  speaker: string;
+  confidence: number;
+  state: SpeakerAssignmentState;
+  manualOverride?: boolean;
+  reason?: string;
+}
+
+export interface SpeakerDiarizationArtifact {
+  id: string;
+  projectId: string;
+  assetId: string;
+  status: SpeakerDiarizationStatus;
+  mode: "mono_mixed" | "stereo_channels";
+  speakerCount: number;
+  speakers: string[];
+  segments: SpeakerDiarizationSegment[];
+  error?: string;
+  completedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReferenceStyleAnalysis {
+  assetId: string;
+  assetName: string;
+  confidence: number;
+  shotCount: number;
+  totalDuration: number;
+  medianShotDuration: number;
+  minShotDuration: number;
+  maxShotDuration: number;
+  cutDensityPerMinute: number;
+  pacing: "rapid" | "brisk" | "measured" | "deliberate";
+  speechWordsPerSecond?: number;
+  suggestedCaptionStyle: {
+    look: "clean" | "rise" | "pop" | "highlight";
+    font?: "Arial" | "Georgia" | "Verdana";
+    entrance: "none" | "rise" | "pop";
+    position: number;
+    background: boolean;
+  };
+  suggestedTransition: "cut" | "dissolve" | "slide";
+  suggestedTransitionSeconds: number;
+  suggestedCutawayCadenceSeconds: number;
+  notes: string[];
+  provenance: {
+    sourceAssetId: string;
+    sourceAssetName: string;
+    mode: "style_metrics_only";
+    usesExternalAssets: false;
+  };
+}
+
 export interface UnifiedMediaIntelligenceManifest {
   projectId: string;
   assetId: string;

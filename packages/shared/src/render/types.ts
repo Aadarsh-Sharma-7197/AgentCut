@@ -59,10 +59,12 @@ export interface RenderPlan {
   captionStyleRanges?: import('../timeline/caption-style.js').CaptionStyleRange[];
   captionStyle?: Partial<import('../timeline/caption-style.js').CaptionStyle>;
   captionEdits?: import("../timeline/types.js").CaptionEdit[];
+  motionItems?: import("../timeline/motion.js").MotionItem[];
   settings: {
     width: number;
     height: number;
     frameRate: number;
+    cropXOffset?: number;
   };
   duration: number; // Total output duration in seconds
   videoClips: RenderClip[];

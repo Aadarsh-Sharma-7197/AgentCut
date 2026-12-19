@@ -6,9 +6,10 @@ import type {
   ProposedOperation,
   Timeline
 } from "@agentcut/shared";
-import { TimelineHistory } from "@agentcut/shared";
+import { TimelineHistory, cloneTimeline, executeEditingPlan, planRequiresExplicitReview, SUPPORTED_MOTION_PRESETS, evaluateMotionItem } from "@agentcut/shared";
 import { deriveOperationDiff } from "./utils/agentCalculations.js";
 import { TimelineSaveQueue } from "./utils/timelineSaveQueue.js";
+import { inferFormatFromPrompt, inferRoleFromFileName } from "./components/StudioComposer.js";
 
 console.log("=== AgentCut Frontend Approval Workflow Test Suite (Step 6.4.4) ===\n");
 
@@ -551,6 +552,229 @@ async function runAllTests() {
 
     assert.strictEqual(pollCount, 5);
     assert.strictEqual(isUncertain, true, "Unsettled execution reaches bounded uncertain state");
+  });
+
+  console.log("\n[Suite 5] Prompt-First Studio Composer Inference & Provenance Guards");
+
+  test("5.1 Prompt format inference distinguishes Reel/Short/Portrait vs Square vs Landscape", () => {
+    assert.strictEqual(inferFormatFromPrompt("Make a 25-second vertical phonk Reel"), "9:16");
+    assert.strictEqual(inferFormatFromPrompt("Create a crisp YouTube Short from this"), "9:16");
+    assert.strictEqual(inferFormatFromPrompt("1:1 square teaser cut"), "1:1");
+    assert.strictEqual(inferFormatFromPrompt("Tighten the first 15 seconds of my interview"), "16:9");
+  });
+
+  test("5.2 Attachment filename role inference assigns soundtrack and cutaway safely", () => {
+    assert.strictEqual(inferRoleFromFileName("beat_phonk.mp3"), "soundtrack");
+    assert.strictEqual(inferRoleFromFileName("dashboard_screenshot.png"), "cutaway");
+    assert.strictEqual(inferRoleFromFileName("interview_take_1.mp4"), "main");
+  });
+
+  console.log("\n[Suite 6] Native Motion Graphics Diff Preview & Editor Sync");
+
+  test("6.1 deriveOperationDiff renders readable Add/Update/Remove Callout summaries", () => {
+    const tlWithCallout = {
+      ...mockTimeline,
+      settings: {
+        ...mockTimeline.settings,
+        motionItems: [
+          {
+            id: "mot_s6_1",
+            kind: "callout" as const,
+            preset: "key-idea-v1" as const,
+            start: 2.0,
+            duration: 2.4,
+            text: "Three Core Wins",
+            position: { x: 0.5, y: 0.18 },
+            style: { textColor: "#f8fafc", accentColor: "#f5c451", backgroundColor: "#111613" },
+            animation: { enterMs: 240, exitMs: 180 }
+          }
+        ]
+      }
+    };
+
+    const addDiff = deriveOperationDiff(
+      {
+        id: "op_mg_1",
+        type: "add_motion_item",
+        description: "Highlight the opening metric",
+        timeRange: { timelineStart: 1.5 },
+        params: { preset: "key-idea-v1", duration: 2.5, text: "3x Faster Export" }
+      },
+      tlWithCallout,
+      mockAssets
+    );
+    assert.strictEqual(addDiff.typeLabel, "Add Callout");
+    assert.strictEqual(addDiff.targetTrackName, "Graphics");
+    assert.ok(addDiff.deltaSummary.includes("3x Faster Export"));
+    assert.strictEqual(addDiff.after?.timelineStart, 1.5);
+    assert.strictEqual(addDiff.after?.duration, 2.5);
+
+    const updDiff = deriveOperationDiff(
+      {
+        id: "op_mg_2",
+        type: "update_motion_item",
+        description: "Refine callout copy",
+        params: { motionId: "mot_s6_1", text: "Three Verified Wins", duration: 3.0 }
+      },
+      tlWithCallout,
+      mockAssets
+    );
+    assert.strictEqual(updDiff.typeLabel, "Update Callout");
+    assert.strictEqual(updDiff.before?.duration, 2.4);
+    assert.strictEqual(updDiff.after?.duration, 3.0);
+
+    const remDiff = deriveOperationDiff(
+      {
+        id: "op_mg_3",
+        type: "remove_motion_item",
+        description: "Remove temporary callout",
+        params: { motionId: "mot_s6_1" }
+      },
+      tlWithCallout,
+      mockAssets
+    );
+    assert.strictEqual(remDiff.typeLabel, "Remove Callout");
+    assert.ok(remDiff.deltaSummary.includes("Three Core Wins"));
+  });
+
+  test("6.2 Editor approval executes add/update motion ops as single undoable revision and restores cleanly", () => {
+    let seqTimeline: Timeline = { ...cloneTimeline(mockTimeline), revision: 1 };
+    const hist = new TimelineHistory({ initialTimeline: seqTimeline });
+
+    const planRes = executeEditingPlan(
+      seqTimeline,
+      {
+        id: "plan_mg_exec",
+        requestId: "req_mg_exec",
+        projectId: "proj_test",
+        summary: "Add key idea callout",
+        operations: [
+          {
+            id: "op_mg_a",
+            type: "add_motion_item",
+            description: "Add opening callout",
+            timeRange: { timelineStart: 2.0 },
+            params: { motionId: "mot_exec_1", text: "Three Verified Fixes", duration: 3.0 }
+          }
+        ],
+        warnings: [],
+        assumptions: [],
+        status: "approved",
+        createdAt: new Date().toISOString()
+      },
+      { assets: mockAssets }
+    );
+    assert.strictEqual(planRes.success, true);
+    if (planRes.success) {
+      const committed = { ...planRes.timeline, revision: 2 };
+      hist.push(committed);
+      assert.strictEqual(committed.settings.motionItems?.length, 1);
+      const undone = hist.undo();
+      assert.strictEqual(undone?.settings.motionItems, undefined, "Undo removes agent-added motion callout in 1 step");
+      const redone = hist.redo();
+      assert.strictEqual(redone?.settings.motionItems?.[0]?.text, "Three Verified Fixes", "Redo restores agent-added callout");
+    }
+  });
+
+  console.log("\n[Suite 7] Milestone A P0 Workflow Guards");
+
+  test("7.1 Auto-apply is blocked for high-impact plans and allowed for benign single non-locked trim", () => {
+    const gated = planRequiresExplicitReview(
+      [
+        {
+          id: "op_p0_1",
+          type: "add_motion_item",
+          description: "Add headline callout",
+          timeRange: { timelineStart: 1.0 },
+          params: { text: "Key Point", duration: 2.0 }
+        }
+      ],
+      mockTimeline
+    );
+    assert.strictEqual(gated.required, true, "High-impact motion addition blocks silent auto-apply");
+
+    const safe = planRequiresExplicitReview(
+      [
+        {
+          id: "op_p0_2",
+          type: "trim_clip",
+          description: "Trim tail slightly",
+          clipId: "cl_1",
+          timeRange: { timelineStart: 0.0, timelineEnd: 18.0 },
+          params: { trimEndDelta: -2.0 }
+        }
+      ],
+      mockTimeline
+    );
+    assert.strictEqual(safe.required, false, "Single trim outside protected ranges passes guard");
+  });
+
+  test("7.2 TimelineHistory preserves protectedRanges across undo/redo", () => {
+    const startTl: Timeline = {
+      ...cloneTimeline(mockTimeline),
+      settings: {
+        ...mockTimeline.settings,
+        protectedRanges: [
+          {
+            id: "pr_1",
+            timelineStart: 0,
+            timelineEnd: 7,
+            reason: "Keep intro locked",
+            lockVideo: true,
+            lockAudio: true,
+            lockCaptions: true,
+            lockEffects: true
+          }
+        ]
+      }
+    };
+    const hist = new TimelineHistory({ initialTimeline: startTl });
+    const nextTl = cloneTimeline(startTl);
+    nextTl.revision = (startTl.revision ?? 1) + 1;
+    nextTl.settings.protectedRanges = [];
+    hist.push(nextTl);
+
+    const undone = hist.undo();
+    assert.strictEqual(undone?.settings.protectedRanges?.length, 1, "Undo restores locked protectedRanges");
+  });
+
+  console.log("\n[Suite 8] Milestone D Multi-Preset Motion Library & Diff Rendering");
+
+  test("8.1 All 5 motion presets evaluate cleanly, render diff previews, and undo atomically", () => {
+    const seqTl: Timeline = { ...cloneTimeline(mockTimeline), revision: 1 };
+    const hist = new TimelineHistory({ initialTimeline: seqTl });
+    const ops: ProposedOperation[] = SUPPORTED_MOTION_PRESETS.map((preset, idx) => ({
+      id: `op_d_${idx}`,
+      type: "add_motion_item",
+      description: `Add ${preset} card`,
+      timeRange: { timelineStart: 1.0 + idx * 3.0 },
+      params: {
+        motionId: `mot_d_${idx}`,
+        preset,
+        duration: 2.2,
+        text: `${preset} Check 42%`
+      }
+    }));
+
+    for (const op of ops) {
+      const diff = deriveOperationDiff(op, seqTl, mockAssets);
+      assert.strictEqual(diff.typeLabel, "Add Callout");
+      assert.strictEqual(diff.targetTrackName, "Graphics");
+    }
+
+    const res = executeEditingPlan(seqTl, { operations: ops }, { assets: mockAssets });
+    assert.strictEqual(res.success, true, "All 5 motion presets validate cleanly in executeEditingPlan");
+    if (res.success) {
+      const committed = { ...res.timeline, revision: 2 };
+      hist.push(committed);
+      assert.strictEqual(committed.settings.motionItems?.length, 5);
+      for (const item of committed.settings.motionItems ?? []) {
+        const midEv = evaluateMotionItem(item, item.start + 0.8, { width: 1080, height: 1920 });
+        assert.strictEqual(midEv.visible, true, `Preset ${item.preset} evaluates visible at mid-window`);
+      }
+      const undone = hist.undo();
+      assert.strictEqual(undone?.settings.motionItems, undefined, "Undo removes entire 5-preset agent batch atomically");
+    }
   });
 
   console.log(`\n=== Verification Results: ${passed} passed, ${failed} failed ===`);

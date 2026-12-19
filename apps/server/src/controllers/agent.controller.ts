@@ -23,6 +23,8 @@ import {
 } from "../services/agent/agent-errors.js";
 import { TimelineConcurrencyError, TimelineNotFoundError } from "../services/timeline.service.js";
 import { GeminiConfigurationError } from "../config/gemini.config.js";
+import { RedisConfigurationError } from "../config/redis.js";
+import { enqueueAgentRequestJob } from "../queues/bullmq.service.js";
 
 export async function createAgentRequestHandler(req: Request, res: Response): Promise<void> {
   const { projectId } = req.params;
@@ -54,15 +56,15 @@ export async function createAgentRequestHandler(req: Request, res: Response): Pr
         throw execErr;
       }
     } else if (req.body?.autoExecute !== false) {
-      queueMicrotask(() => {
-        executeAgentRequest(projectId, request.id).catch((err) => {
-          console.error(`[AgentRequestService] Background execution error for ${request.id}:`, err);
-        });
-      });
+      await enqueueAgentRequestJob(projectId, request.id);
     }
 
     res.status(201).json({ data: request });
   } catch (err) {
+    if (err instanceof RedisConfigurationError) {
+      res.status(503).json({ error: err.message });
+      return;
+    }
     if (err instanceof AgentValidationError || err instanceof GeminiConfigurationError) {
       res.status(400).json({ error: err.message });
       return;
@@ -209,7 +211,8 @@ export async function approveAgentRequestHandler(req: Request, res: Response): P
   try {
     const result = await approveAgentRequest(projectId, requestId.trim(), {
       planHash: planHash.trim(),
-      expectedTimelineRevision
+      expectedTimelineRevision,
+      autoApproved: req.body?.autoApproved === true
     });
 
     res.status(200).json({ data: result });

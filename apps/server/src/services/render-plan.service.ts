@@ -7,9 +7,11 @@ import {
 } from "@agentcut/shared";
 import * as mediaService from "./media.service.js";
 import { resolveStoredFilePath } from "../config/storage.js";
+import { headObject, mediaObjectKey } from "./object-storage.service.js";
 
 export interface ServerRenderClip extends RenderClip {
   resolvedFilePath: string;
+  s3Key?: string;
   hasAudio?: boolean;
 }
 
@@ -92,6 +94,14 @@ export async function validateServerRenderPlan(
       return null;
     }
 
+    // Provenance enforcement: reference-role assets are analysis-only
+    if (asset.role === "reference" || asset.excludeFromExport === true) {
+      errors.push(
+        `Clip '${clip.clipId}' references style-reference asset '${asset.originalName}', which is excluded from export.`
+      );
+      return null;
+    }
+
     // Required media stream check
     if (expectedStreamType === "video" && (!asset.videoCodec || asset.videoCodec.trim() === "")) {
       errors.push(
@@ -104,8 +114,9 @@ export async function validateServerRenderPlan(
       );
     }
 
-    // Physical file existence on disk
+    // Verify media object exists in S3 and prepare worker scratch path
     let resolvedFilePath = "";
+    let s3Key = "";
     try {
       const assetDetail = await mediaService.getMediaAssetById(projectId, clip.assetId);
       if (!assetDetail) {
@@ -114,22 +125,26 @@ export async function validateServerRenderPlan(
       }
 
       resolvedFilePath = resolveStoredFilePath(projectId, assetDetail.storedFileName);
-      if (!fs.existsSync(resolvedFilePath)) {
-        errors.push(
-          `Physical media file for asset '${asset.originalName}' is missing on disk (expected: ${assetDetail.storedFileName}).`
-        );
-        return null;
-      }
+      const legacyLocalExists = !assetDetail.s3Key && fs.existsSync(resolvedFilePath) && fs.statSync(resolvedFilePath).size > 0;
+      if (!legacyLocalExists) {
+        s3Key = assetDetail.s3Key ?? mediaObjectKey(projectId, assetDetail.storedFileName);
+        const objectHead = await headObject(s3Key);
+        if (!objectHead) {
+          errors.push(
+            `Media object for asset '${asset.originalName}' was not found in S3 storage (expected key: ${s3Key}).`
+          );
+          return null;
+        }
 
-      const fileStat = fs.statSync(resolvedFilePath);
-      if (fileStat.size === 0) {
-        errors.push(
-          `Physical media file for asset '${asset.originalName}' is corrupted or empty (0 bytes).`
-        );
-        return null;
+        if (objectHead.contentLength <= 0) {
+          errors.push(
+            `Media object for asset '${asset.originalName}' is corrupted or empty (0 bytes) in S3 storage.`
+          );
+          return null;
+        }
       }
     } catch (err) {
-      errors.push(`Filesystem resolution error for asset '${clip.assetId}': ${(err as Error).message}`);
+      errors.push(`Object storage resolution error for asset '${clip.assetId}': ${(err as Error).message}`);
       return null;
     }
 
@@ -144,6 +159,7 @@ export async function validateServerRenderPlan(
     return {
       ...clip,
       resolvedFilePath,
+      s3Key,
       hasAudio: Boolean(asset.audioCodec && asset.audioCodec.trim() !== "")
     };
   };

@@ -331,9 +331,28 @@ export function deriveOperationDiff(
     }
 
     case "add_music_bed":
-    case "set_audio_mix":
-      return {opId:op.id,typeLabel:op.type==="add_music_bed" ? "Add music bed" : "Audio mix",targetTrackName:"Audio",
+      return {opId:op.id,typeLabel:"Add music bed",targetTrackName:"Audio",
         rawType:op.type,description:op.description,deltaSummary:op.description,warnings};
+    case "set_audio_mix": {
+      const details = [
+        typeof op.params.dialogue === "number" ? `dialogue ${Math.round(op.params.dialogue * 100)}%` : null,
+        typeof op.params.music === "number" ? `music ${Math.round(op.params.music * 100)}%` : null,
+        typeof op.params.duck === "boolean" ? `ducking ${op.params.duck ? "on" : "off"}` : null,
+        typeof op.params.noiseReduction === "boolean" ? `noise reduction ${op.params.noiseReduction ? "on" : "off"}` : null,
+        typeof op.params.normalizeLoudness === "boolean" ? `loudness normalization ${op.params.normalizeLoudness ? "on" : "off"}` : null,
+        typeof op.params.fadeIn === "number" ? `fade in ${op.params.fadeIn}s` : null,
+        typeof op.params.fadeOut === "number" ? `fade out ${op.params.fadeOut}s` : null
+      ].filter(Boolean).join(" · ");
+      return {
+        opId:op.id,
+        typeLabel:"Audio mix",
+        targetTrackName:"Audio",
+        rawType:op.type,
+        description:op.description,
+        deltaSummary: details || op.description,
+        warnings
+      };
+    }
     case "set_clip_effects":
       return {opId:op.id,typeLabel:"Clip effects",targetTrackName:trackName,targetClipName:clipName,rawType:op.type,description:op.description,
         deltaSummary:Object.entries(op.params).map(([key,value]) => key === "monochrome" ? `Black & white ${Number(value)*100}%` :
@@ -342,6 +361,31 @@ export function deriveOperationDiff(
     case "edit_caption":
       return {opId:op.id,typeLabel:"Edit caption",targetTrackName:"Captions",rawType:op.type,description:`Source cue ${op.params.segmentId}`,
         deltaSummary:captionChanges(op),warnings};
+    case "insert_source_range": {
+      const sStart = op.timeRange?.sourceStart ?? 0;
+      const sEnd = op.timeRange?.sourceEnd ?? sStart;
+      const tStart = op.timeRange?.timelineStart ?? 0;
+      const dur = Math.max(0, sEnd - sStart);
+      const srcAsset = op.assetId ? assetMap.get(op.assetId) : undefined;
+      return {
+        opId: op.id,
+        typeLabel: "Insert Segment",
+        rawType: op.type,
+        description: op.description,
+        explanation: op.explanation,
+        targetTrackName: trackName,
+        targetClipName: srcAsset?.originalName ?? op.assetId,
+        after: {
+          timelineStart: tStart,
+          timelineEnd: tStart + dur,
+          duration: dur,
+          sourceRange: `${formatSec(sStart)} – ${formatSec(sEnd)}`,
+          trackName
+        },
+        deltaSummary: `Insert ${formatSec(sStart)}–${formatSec(sEnd)} at ${formatSec(tStart)}${op.params?.ripple ? " (ripple shift later clips)" : ""}`,
+        warnings
+      };
+    }
     case "add_broll_overlay":
       return {opId:op.id,typeLabel:"B-roll overlay",targetTrackName:"B-roll",rawType:op.type,description:op.description,
         deltaSummary:`Cover the picture at ${op.timeRange?.timelineStart}s and retain the original audio.`,warnings};
@@ -349,6 +393,83 @@ export function deriveOperationDiff(
       return {opId:op.id,typeLabel:"Floating captions",targetTrackName:"Sequence",rawType:op.type,
         description:op.timeRange?.timelineEnd !== undefined ? `Timeline ${op.timeRange.timelineStart ?? 0}s to ${op.timeRange.timelineEnd}s` : "Sequence captions",
         deltaSummary:captionChanges(op),warnings};
+    case "add_motion_item": {
+      const start = typeof op.timeRange?.timelineStart === "number" ? op.timeRange.timelineStart : Number(op.params.start ?? 0);
+      const duration = typeof op.params.duration === "number"
+        ? op.params.duration
+        : (typeof op.timeRange?.timelineStart === "number" && typeof op.timeRange?.timelineEnd === "number"
+          ? Math.max(0.2, op.timeRange.timelineEnd - op.timeRange.timelineStart)
+          : 2.4);
+      const headline = typeof op.params.text === "string" ? op.params.text : op.description;
+      return {
+        opId: op.id,
+        typeLabel: "Add Callout",
+        rawType: op.type,
+        description: op.description || `Add callout "${headline}"`,
+        explanation: op.explanation,
+        targetTrackName: "Graphics",
+        after: {
+          timelineStart: start,
+          timelineEnd: start + duration,
+          duration
+        },
+        deltaSummary: `Callout "${headline}" (${formatSec(start)} – ${formatSec(start + duration)})`,
+        warnings
+      };
+    }
+    case "update_motion_item": {
+      const motionId = typeof op.params.motionId === "string" ? op.params.motionId : "";
+      const existing = timeline?.settings.motionItems?.find((m) => m.id === motionId);
+      const nextStart = typeof op.timeRange?.timelineStart === "number"
+        ? op.timeRange.timelineStart
+        : (typeof op.params.start === "number" ? op.params.start : existing?.start);
+      const nextDuration = typeof op.params.duration === "number" ? op.params.duration : existing?.duration;
+      return {
+        opId: op.id,
+        typeLabel: "Update Callout",
+        rawType: op.type,
+        description: op.description || `Update callout ${existing?.text ? `"${existing.text}"` : motionId}`,
+        explanation: op.explanation,
+        targetTrackName: "Graphics",
+        ...(existing ? {
+          before: {
+            timelineStart: existing.start,
+            timelineEnd: existing.start + existing.duration,
+            duration: existing.duration
+          }
+        } : {}),
+        ...(nextStart !== undefined && nextDuration !== undefined ? {
+          after: {
+            timelineStart: nextStart,
+            timelineEnd: nextStart + nextDuration,
+            duration: nextDuration
+          }
+        } : {}),
+        deltaSummary: typeof op.params.text === "string" ? `Update text to "${op.params.text}"` : op.description,
+        warnings
+      };
+    }
+    case "remove_motion_item": {
+      const motionId = typeof op.params.motionId === "string" ? op.params.motionId : "";
+      const existing = timeline?.settings.motionItems?.find((m) => m.id === motionId);
+      return {
+        opId: op.id,
+        typeLabel: "Remove Callout",
+        rawType: op.type,
+        description: op.description || `Remove callout ${existing?.text ? `"${existing.text}"` : motionId}`,
+        explanation: op.explanation,
+        targetTrackName: "Graphics",
+        ...(existing ? {
+          before: {
+            timelineStart: existing.start,
+            timelineEnd: existing.start + existing.duration,
+            duration: existing.duration
+          }
+        } : {}),
+        deltaSummary: existing ? `Removes callout "${existing.text}"` : `Removes callout ${motionId}`,
+        warnings
+      };
+    }
     case "delete_clip": {
       if (!clip) {
         warnings.push(`Target clip '${op.clipId || "unknown"}' not found on current timeline.`);

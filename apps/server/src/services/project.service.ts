@@ -8,7 +8,11 @@ import { deleteAudioExtractionsByProject } from "./audio-extraction.service.js";
 import { deleteSilenceDetectionsByProject } from "./silence-detection.service.js";
 import { deleteTranscriptionsByProject } from "./transcription.service.js";
 import { deleteSceneDetectionsByProject } from "./scene-detection.service.js";
+import { deleteSpeakerDiarizationsByProject } from "./speaker-diarization.service.js";
+import { deleteShortsByProject } from "../routes/short.routes.js";
 import { deleteAgentRequestsByProject } from "./agent/agent-request.service.js";
+import { deleteCreativeDraftsByProject } from "./agent/draft.service.js";
+import { deleteProjectObjects } from "./object-storage.service.js";
 import type { Project } from "@agentcut/shared";
 
 const COLLECTION_NAME = "projects";
@@ -82,7 +86,11 @@ export async function deleteProject(id: string): Promise<boolean> {
         deleteSilenceDetectionsByProject(id),
         deleteTranscriptionsByProject(id),
         deleteSceneDetectionsByProject(id),
-        deleteAgentRequestsByProject(id)
+        deleteSpeakerDiarizationsByProject(id),
+        deleteShortsByProject(id),
+        deleteAgentRequestsByProject(id),
+        deleteCreativeDraftsByProject(id),
+        deleteProjectObjects(id)
       ]);
     } catch (err) {
       console.error(`[ProjectService] Warning: Sub-collection cleanup failed after deleting project '${id}':`, err);

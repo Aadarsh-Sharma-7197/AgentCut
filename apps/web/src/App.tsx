@@ -42,7 +42,7 @@ export function App() {
   if (path === "/") return <LandingPage signedIn={!!user}/>;
   if (path === "/signin" || path === "/signup") return <AccountPage signup={path === "/signup"}/>;
   if (path !== "/studio") return <main className="account-panel"><h1>Page not found</h1><a href="/">AgentCut home</a></main>;
-  if (error || !ready || !user) return <main className="account-panel" role="status">{error ? <><p>Your studio could not connect.</p><button onClick={()=>location.reload()}>Try again</button></> : "Opening your studio…"}</main>;
+  if (error || !ready || !user) return <main className="account-panel" role="status">{error ? <><p>Your studio could not connect.</p><button onClick={()=>location.reload()}>Try again</button></> : "Opening your studioï¿½"}</main>;
   return <Studio key={user.id} user={user}/>;
 }
 
@@ -133,7 +133,7 @@ function Studio({user}: {user: Account}) {
             error={error}
             onRetry={loadProjects}
             onNewProject={() => setIsCreateModalOpen(true)}
-            onOpenProject={handleOpenProject}
+            onOpenProject={(id) => { void loadProjects(); handleOpenProject(id); }}
             onRename={async (id, name) => {
               const updated = await renameProjectApi(id, name);
               setProjects(items => [updated, ...items.filter(item => item.id !== id)]);

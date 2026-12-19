@@ -50,12 +50,16 @@ export type ProposedOperationType =
   | "trim_clip"
   | "move_clip"
   | "delete_clip"
+  | "insert_source_range"
   | "add_music_bed"
   | "set_audio_mix"
   | "set_clip_effects"
   | "edit_caption"
   | "add_broll_overlay"
-  | "add_floating_captions";
+  | "add_floating_captions"
+  | "add_motion_item"
+  | "update_motion_item"
+  | "remove_motion_item";
 
 export const SUPPORTED_PROPOSED_OPERATIONS = [
   "remove_silence",
@@ -63,12 +67,16 @@ export const SUPPORTED_PROPOSED_OPERATIONS = [
   "trim_clip",
   "move_clip",
   "delete_clip",
+  "insert_source_range",
   "add_music_bed",
   "set_audio_mix",
   "set_clip_effects",
   "edit_caption",
   "add_broll_overlay",
-  "add_floating_captions"
+  "add_floating_captions",
+  "add_motion_item",
+  "update_motion_item",
+  "remove_motion_item"
 ] as const;
 
 export type PlanStatus =
@@ -174,8 +182,54 @@ export interface EditorSelection {
   revision: number;
   sourceId?: string;
   clipId?: string;
+  selectedMotionId?: string;
+  selectedTimelineRange?: { start: number; end: number };
   captionSegmentId?:number;
   visibleSourceIds: string[];
+}
+
+export function planRequiresExplicitReview(
+  operations: readonly ProposedOperation[],
+  timeline?: import("../timeline/types.js").Timeline | null
+): { required: boolean; reason?: string } {
+  if (!Array.isArray(operations) || operations.length === 0) {
+    return { required: false };
+  }
+  for (const op of operations) {
+    if (op.type === "add_motion_item" || op.type === "remove_motion_item") {
+      return { required: true, reason: "Adding or removing motion graphics requires explicit approval." };
+    }
+    if (op.type === "remove_silence") {
+      return { required: true, reason: "Removing dialogue or silence intervals requires explicit approval." };
+    }
+    if (op.type === "delete_clip") {
+      return { required: true, reason: "Deleting clips requires explicit approval." };
+    }
+    if (op.type === "insert_source_range" && op.params?.ripple === true) {
+      return { required: true, reason: "Ripple-inserting source footage shifts later clips and requires explicit approval." };
+    }
+    if (op.type === "edit_caption" && timeline?.settings?.captionEdits?.length) {
+      const segId = op.params?.segmentId;
+      if (timeline.settings.captionEdits.some((e) => e.assetId === op.assetId && e.segmentId === segId)) {
+        return { required: true, reason: "Modifying manually edited captions requires explicit approval." };
+      }
+    }
+  }
+  if (operations.length >= 3) {
+    return { required: true, reason: "Multi-step timeline restructuring requires explicit approval." };
+  }
+  if (timeline?.settings?.protectedRanges?.length) {
+    for (const op of operations) {
+      const tr = op.timeRange;
+      if (tr?.timelineStart !== undefined) {
+        const end = tr.timelineEnd ?? tr.timelineStart + (Number(op.params?.duration) || 1);
+        if (timeline.settings.protectedRanges.some((pr) => tr.timelineStart! < pr.timelineEnd && end > pr.timelineStart)) {
+          return { required: true, reason: "Changes near locked timeline ranges require explicit approval." };
+        }
+      }
+    }
+  }
+  return { required: false };
 }
 
 export interface CreateAgentRequestDTO {

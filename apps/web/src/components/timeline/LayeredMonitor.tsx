@@ -68,6 +68,8 @@ export function LayeredMonitor({projectId, timeline, time, playing, duration, on
   const base = findActiveVideoClipAtTime(layers.base, time)?.clip;
   const overlay=findActiveVideoClipAtTime(layers.overlay,time)?.clip;
   const picture=overlay ?? base;
+  const blend=overlay?.effects?.transition==="dissolve" ? Math.min((overlay.sourceEnd-overlay.sourceStart)/2,overlay.effects.transitionSeconds??0.18) : 0;
+  const opacity=overlay && blend ? Math.max(0,Math.min(1,(time-overlay.timelineStart)/blend,(getClipTimelineEnd(overlay)-time)/blend)) : 1;
   const shots=useMemo(()=>layers.base.tracks.filter(t=>t.enabled && t.type==="video").flatMap(t=>t.clips).sort((a,b)=>a.timelineStart-b.timelineStart),[layers]);
   const index=base ? shots.indexOf(base) : -1;
   const next=index>=0 ? shots[index+1] : undefined;
@@ -85,7 +87,8 @@ export function LayeredMonitor({projectId, timeline, time, playing, duration, on
   const media = (clip: Clip, audioOnly: boolean, volume=1) => <MediaLayer volume={volume} key={clip.id} src={getMediaStreamUrl(projectId, clip.assetId)}
     time={clip.sourceStart + time - clip.timelineStart} playing={playing} audio={audioOnly}/>;
   return <div style={{position:"absolute", inset:0, background:"black",overflow:"hidden"}}>
-    {picture && <div style={{position:"absolute",inset:0,transform:!overlay && kind==="slide" && progress ? `translateX(-${100*progress}%)` : undefined,filter:clipPictureFilter(picture,time,timeline.settings.monochrome)}}><div style={{position:"absolute",inset:0,transform:`scale(${shotZoom(picture,time,timeline.settings.frameRate)})`}}>{media(picture, false)}</div>
+    {overlay && blend>0 && base && <div style={{position:"absolute",inset:0,filter:clipPictureFilter(base,time,timeline.settings.monochrome),transform:`scale(${shotZoom(base,time,timeline.settings.frameRate)})`}}>{media(base,false)}</div>}
+    {picture && <div style={{position:"absolute",inset:0,opacity,transform:!overlay && kind==="slide" && progress ? `translateX(-${100*progress}%)` : undefined,filter:clipPictureFilter(picture,time,timeline.settings.monochrome)}}><div style={{position:"absolute",inset:0,transform:`scale(${shotZoom(picture,time,timeline.settings.frameRate)})`}}>{media(picture, false)}</div>
       {!!picture.effects?.vignette && <div style={{position:"absolute",inset:0,background:`radial-gradient(ellipse, transparent 18%, rgba(0,0,0,${picture.effects.vignette*.8}))`}}/>}</div>}
     {!overlay && progress>0 && next && !isDip(kind) && <div style={{position:"absolute",inset:0,
       filter:clipPictureFilter({...next,effects:next.effects && {...next.effects,fadeIn:0,fadeOut:0}},next.timelineStart,timeline.settings.monochrome),

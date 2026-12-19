@@ -65,8 +65,26 @@ export class GeminiPlanProvider implements AgentPlanProvider {
           if (controller.signal.aborted) reject(controller.signal.reason);
           else controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {once:true});
         });
+        const frames = context.visualFrames ?? [];
+        const contents =
+          frames.length > 0
+            ? [
+                {
+                  role: "user",
+                  parts: [
+                    { text: userContent },
+                    ...frames.map((frame) => ({
+                      inlineData: {
+                        mimeType: frame.mimeType,
+                        data: frame.dataBase64
+                      }
+                    }))
+                  ]
+                }
+              ]
+            : userContent;
         return await Promise.race([stopped, this.client.models.generateContent({
-          model, contents:userContent,
+          model, contents,
           config:{systemInstruction, abortSignal:controller.signal, responseMimeType:"application/json",
             responseJsonSchema:GEMINI_DECISION_JSON_SCHEMA, maxOutputTokens:this.config.maxOutputTokens,
             temperature:this.config.temperature,

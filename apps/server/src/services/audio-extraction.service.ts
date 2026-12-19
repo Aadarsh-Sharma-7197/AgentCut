@@ -9,6 +9,13 @@ import {
   resolveStoredFilePath
 } from "../config/storage.js";
 import {
+  analysisAudioObjectKey,
+  ensureLocalObject,
+  mediaObjectKey,
+  putObjectFromFile
+} from "./object-storage.service.js";
+import { publishProjectEvent } from "../queues/events.js";
+import {
   AudioExtractionDocument,
   toAudioExtractionDTO
 } from "../models/audio-extraction.model.js";
@@ -116,6 +123,7 @@ export async function requestAudioExtraction(
     if (existingDoc.status === "completed") {
       try {
         const audioPath = resolveAssetAnalysisAudioPath(projectId, assetId);
+        await ensureLocalObject(analysisAudioObjectKey(projectId, assetId), audioPath);
         if (fs.existsSync(audioPath)) {
           const stats = fs.statSync(audioPath);
           if (stats.size > 0) {
@@ -124,7 +132,7 @@ export async function requestAudioExtraction(
           }
         }
       } catch {
-        // Fall through to re-extract if filesystem check failed
+        // Fall through to re-extract if S3/filesystem check failed
       }
     } else if (existingDoc.status === "no_audio") {
       // Asset has no audio stream — return cached status
@@ -132,12 +140,34 @@ export async function requestAudioExtraction(
     }
   }
 
-  // 5. Check if source media file physically exists
+  // 5. Ensure source media file is hydrated locally from S3
   let sourceFilePath: string;
   try {
     sourceFilePath = resolveStoredFilePath(projectId, storedFileName);
+    await ensureLocalObject(mediaAssetData.s3Key ?? mediaObjectKey(projectId, storedFileName), sourceFilePath);
   } catch (err) {
-    throw new Error(`Failed to resolve source media path: ${err instanceof Error ? err.message : "Unknown error"}`);
+    const msg = err instanceof Error ? err.message : "Unknown error";
+    const meta = err as { name?: string; $metadata?: { httpStatusCode?: number } };
+    const isMissing = meta?.name === "NoSuchKey" || meta?.name === "NotFound" || meta?.$metadata?.httpStatusCode === 404 || msg.includes("NoSuchKey");
+    const errorMsg = isMissing ? "Source media file not found on disk or S3." : `Failed to retrieve source media from S3: ${msg}`;
+    const now = new Date();
+    await col.updateOne(
+      { projectId, assetId },
+      {
+        $set: {
+          projectId,
+          assetId,
+          status: "failed",
+          error: errorMsg,
+          updatedAt: now
+        },
+        $setOnInsert: {
+          createdAt: now
+        }
+      },
+      { upsert: true }
+    );
+    throw new Error(errorMsg);
   }
 
   if (!fs.existsSync(sourceFilePath)) {
@@ -243,6 +273,7 @@ export async function requestAudioExtraction(
     },
     { upsert: true }
   );
+  void publishProjectEvent({ type: "analysis:update", projectId, assetId, modality: "audio", status: "processing" });
 
   // 10. Construct FFmpeg command arguments:
   // Output format: WAV container, PCM signed 16-bit (pcm_s16le), mono (-ac 1), 16,000 Hz (-ar 16000)
@@ -333,8 +364,13 @@ export async function requestAudioExtraction(
 
           const audioInfo = await inspectAudioFile(tempAudioPath);
 
-          // Atomic promotion: rename tempAudioPath to finalAudioPath
+          // Atomic promotion: rename tempAudioPath to finalAudioPath and upload to S3
           fs.renameSync(tempAudioPath, finalAudioPath);
+          await putObjectFromFile(
+            analysisAudioObjectKey(projectId, assetId),
+            finalAudioPath,
+            "audio/wav"
+          );
 
           const completionTime = new Date();
           const updatedDoc = await col.findOneAndUpdate(
@@ -363,6 +399,7 @@ export async function requestAudioExtraction(
             throw new Error("Failed to retrieve updated audio extraction document from database.");
           }
 
+          void publishProjectEvent({ type: "analysis:update", projectId, assetId, modality: "audio", status: "completed" });
           resolve(toAudioExtractionDTO(updatedDoc));
         } catch (validationErr) {
           // Clean up temporary file if promotion or validation failed
@@ -375,6 +412,7 @@ export async function requestAudioExtraction(
             { projectId, assetId },
             { $set: { status: "failed", error: errMsg, updatedAt: new Date() } }
           );
+          void publishProjectEvent({ type: "analysis:update", projectId, assetId, modality: "audio", status: "failed", error: errMsg });
           reject(new Error(errMsg));
         }
       });

@@ -101,7 +101,7 @@ export const GEMINI_AGENT_DECISION_SCHEMA = {
                     }
                   },
                   params: { type: "OBJECT", properties: {
-                    dialogue:{type:"NUMBER"}, music:{type:"NUMBER"}, duck:{type:"BOOLEAN"},
+                    dialogue:{type:"NUMBER"}, music:{type:"NUMBER"}, duck:{type:"BOOLEAN"}, noiseReduction:{type:"BOOLEAN"}, normalizeLoudness:{type:"BOOLEAN"},
                     monochrome:{type:"NUMBER"}, fadeIn:{type:"NUMBER"}, fadeOut:{type:"NUMBER"},
                     zoom:{type:"NUMBER"},vignette:{type:"NUMBER"},contrast:{type:"NUMBER"},warmth:{type:"NUMBER"},transition:{type:"STRING"},transitionSeconds:{type:"NUMBER"},
                     captionStyle: {type:"OBJECT", required:["font","entrance"], properties:{
@@ -109,6 +109,10 @@ export const GEMINI_AGENT_DECISION_SCHEMA = {
                       entrance:{type:"STRING",enum:["none","rise","pop","unchanged"],description:"The requested entrance animation, independent of look. Use unchanged if unspecified."},
                       look:{type:"STRING",enum:["clean","rise","pop","highlight"]},color:{type:"STRING"},accent:{type:"STRING"},size:{type:"NUMBER"},position:{type:"NUMBER"},duration:{type:"INTEGER"},outline:{type:"NUMBER"},background:{type:"BOOLEAN"}}},
                     segmentId: {type:"INTEGER"}, captionText: {type:"STRING"},
+                    motionId: {type:"STRING"}, preset: {type:"STRING"}, start: {type:"NUMBER"}, duration: {type:"NUMBER"}, text: {type:"STRING"},
+                    position: {type:"OBJECT", properties:{x:{type:"NUMBER"}, y:{type:"NUMBER"}}},
+                    style: {type:"OBJECT", properties:{textColor:{type:"STRING"}, accentColor:{type:"STRING"}, backgroundColor:{type:"STRING"}}},
+                    animation: {type:"OBJECT", properties:{enterMs:{type:"INTEGER"}, exitMs:{type:"INTEGER"}}},
                     edge: {type:"STRING"}, targetTime: {type:"NUMBER"}, splitTime: {type:"NUMBER"},
                     newTimelineStart: {type:"NUMBER"}, newTrackId: {type:"STRING"}
                   }, additionalProperties:true },

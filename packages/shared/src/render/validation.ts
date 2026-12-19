@@ -1,4 +1,5 @@
 import type { RenderPlan, RenderPlanValidationResult, RenderClip } from "./types.js";
+import { validateMotionItems } from "../timeline/motion.js";
 
 /**
  * Validates a structured RenderPlan purely against domain rules.
@@ -142,6 +143,18 @@ export function validateRenderPlan(plan: RenderPlan): RenderPlanValidationResult
   }
   if (plan.output.pixelFormat !== "yuv420p") {
     errors.push(`Unsupported pixel format '${plan.output.pixelFormat}'. Only 'yuv420p' is supported for universal MP4 compatibility.`);
+  }
+
+  // 8. Motion graphics items validation
+  if (plan.motionItems !== undefined) {
+    const motionErrs = validateMotionItems(plan.motionItems, {
+      sequenceDuration: typeof plan.duration === "number" && Number.isFinite(plan.duration) && plan.duration > 0 ? plan.duration : undefined,
+      canvasWidth: plan.settings.width,
+      canvasHeight: plan.settings.height
+    });
+    for (const err of motionErrs) {
+      errors.push(`${err.path}: ${err.message}`);
+    }
   }
 
   return {

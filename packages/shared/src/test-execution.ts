@@ -780,5 +780,81 @@ export function runExecutionEngineTests(): { passed: number; failed: number } {
     }
   }
 
+  // 12. Native Motion Graphics Operations
+  console.log("\n[Test 12] Motion Item Plan Execution");
+  {
+    const baseTl = createBaseTestTimeline();
+    let seqId = 1;
+    const motionPlan: AgentEditingPlan = {
+      id: "plan_motion_ops",
+      requestId: "req_motion_ops",
+      projectId: "proj_exec",
+      summary: "Add, update, and verify motion callout",
+      status: "proposed",
+      createdAt: new Date().toISOString(),
+      operations: [
+        {
+          id: "op_m_add",
+          type: "add_motion_item",
+          description: "Add callout at 1.5s",
+          timeRange: { timelineStart: 1.5 },
+          params: {
+            preset: "key-idea-v1",
+            duration: 2.5,
+            text: "Three Core Features"
+          }
+        },
+        {
+          id: "op_m_upd",
+          type: "update_motion_item",
+          description: "Refine callout headline",
+          params: {
+            motionId: "det_motion_1",
+            text: "3 Core Features",
+            duration: 3.0
+          }
+        }
+      ]
+    };
+    const frozenBase = deepFreeze(createBaseTestTimeline());
+    const resAddUpd = executeEditingPlan(frozenBase, motionPlan, {
+      assets: [mockAsset],
+      idGenerator: () => `det_motion_${seqId++}`
+    });
+    assert(resAddUpd.success === true, "add_motion_item + update_motion_item execute sequentially");
+    if (resAddUpd.success) {
+      assert(resAddUpd.timeline.settings.motionItems?.length === 1, "Result has 1 motion callout");
+      assert(resAddUpd.timeline.settings.motionItems?.[0].text === "3 Core Features", "update_motion_item updated callout created in earlier op");
+      assert(resAddUpd.timeline.settings.motionItems?.[0].duration === 3.0, "update_motion_item updated duration cleanly");
+    }
+
+    const failPlan: AgentEditingPlan = {
+      id: "plan_motion_fail",
+      requestId: "req_motion_fail",
+      projectId: "proj_exec",
+      summary: "Invalid remove fails without partial mutation",
+      status: "proposed",
+      createdAt: new Date().toISOString(),
+      operations: [
+        {
+          id: "op_m_add2",
+          type: "add_motion_item",
+          description: "Add callout",
+          timeRange: { timelineStart: 1.0 },
+          params: { text: "Temp Callout" }
+        },
+        {
+          id: "op_m_rem_bad",
+          type: "remove_motion_item",
+          description: "Remove missing callout",
+          params: { motionId: "does_not_exist" }
+        }
+      ]
+    };
+    const failRes = executeEditingPlan(frozenBase, failPlan, { assets: [mockAsset] });
+    assert(failRes.success === false && failRes.timeline === frozenBase, "Failing motion op aborts plan without partial mutation");
+    assert(baseTl.settings.motionItems === undefined, "Base timeline unaffected");
+  }
+
   return { passed, failed };
 }

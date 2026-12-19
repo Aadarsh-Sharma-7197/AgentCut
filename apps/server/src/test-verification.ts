@@ -5,7 +5,10 @@ import path from "path";
 import fs from "fs";
 import os from "os";
 import { EventEmitter } from "events";
-import { spawnSync } from "child_process";
+import { execFile, spawnSync } from "child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 dotenv.config({ path: "./apps/server/.env" });
 dotenv.config({ path: path.resolve(process.cwd(), "apps/server/.env") });
@@ -172,8 +175,11 @@ import {
 } from "./services/agent/gemini/index.js";
 import {
   setCustomPlanProvider,
-  getActivePlanProvider
+  getActivePlanProvider,
+  approveAgentRequest
 } from "./services/agent/agent-request.service.js";
+import { SUPPORTED_MOTION_PRESETS, getMotionPresetMeta } from "@agentcut/shared";
+import { reconcileDanglingFirstCutJobs } from "./services/agent/first-cut.service.js";
 import {
   createReadOnlyToolRegistry,
   getProjectContextTool,
@@ -181,8 +187,25 @@ import {
   getTimelineTool,
   searchSpeechTool,
   searchSilenceTool,
-  searchScenesTool
+  searchScenesTool,
+  inspectSceneFramesTool
 } from "./services/agent/tools/index.js";
+import { WebSocket } from "ws";
+import {
+  getS3Config,
+  headObject,
+  ObjectStorageConfigurationError
+} from "./services/object-storage.service.js";
+import { getRedisConfig, RedisConfigurationError } from "./config/redis.js";
+import { attachWebSocketServer, type WebSocketServerHandle } from "./services/websocket.service.js";
+import { publishProjectEvent } from "./queues/events.js";
+import { installMockRedisAndBullMQHooks, startMockS3Server, type MockRedisQueueHarness, type MockS3Handle } from "./test-infra-mocks.js";
+import { diarizeMonoPcmSegments } from "./services/speaker-diarization.service.js";
+import { shortlistHighlights, discoverChapters } from "./services/shortlist-highlights.js";
+import { detectBeatsFromPcm } from "./services/beat-analysis.js";
+import { composeCreativeDraft, buildCreativeBrief } from "./services/agent/creative-planner.service.js";
+import { planMotionOpportunities } from "./services/agent/motion-planner.service.js";
+import { probeFrameLumaMetrics, findUsableCutawayStart } from "./services/cutaway-frame-check.service.js";
 import {
   validateEditingPlan,
   validateEditingPlanAgainstProject
@@ -195,6 +218,10 @@ import {
   getTimelineByProject
 } from "./services/timeline.service.js";
 import { computePlanHash } from "./services/agent/plan-hash.js";
+import { computeMotionPlateLayout, type MotionItem } from "@agentcut/shared";
+import { getMotionCacheDir } from "./services/render-motion.js";
+import { searchBeatsTool } from "./services/agent/tools/search-beats.tool.js";
+import { buildCaptionSrt, buildFloatingCaptions } from "./services/render-captions.js";
 import {
   reconcileDanglingExecutions,
   reconcileExecutingRequest,
@@ -218,6 +245,32 @@ async function runTests() {
   console.log("=== AgentCut Timeline Persistence Verification Test Suite ===");
   const serverPort = 3999;
   let server: Server;
+  let wsHandle: WebSocketServerHandle | undefined;
+  let mockS3: MockS3Handle | undefined;
+  let redisHarness: MockRedisQueueHarness | undefined;
+
+  // Verify strict configuration enforcement before starting test infrastructure harnesses
+  const savedS3Bucket = process.env.S3_BUCKET;
+  const savedRedisUrl = process.env.REDIS_URL;
+  delete process.env.S3_BUCKET;
+  delete process.env.REDIS_URL;
+  let s3ConfigStrictError = false;
+  let redisConfigStrictError = false;
+  try {
+    getS3Config();
+  } catch (err) {
+    s3ConfigStrictError = err instanceof ObjectStorageConfigurationError;
+  }
+  try {
+    getRedisConfig();
+  } catch (err) {
+    redisConfigStrictError = err instanceof RedisConfigurationError;
+  }
+  if (savedS3Bucket) process.env.S3_BUCKET = savedS3Bucket;
+  if (savedRedisUrl) process.env.REDIS_URL = savedRedisUrl;
+
+  mockS3 = await startMockS3Server("agentcut-test");
+  redisHarness = installMockRedisAndBullMQHooks();
 
   await connectDB();
 
@@ -226,6 +279,11 @@ async function runTests() {
       console.log(`[Test Server] Started on http://localhost:${serverPort}`);
       resolve();
     });
+  });
+  // Synthetic FFmpeg preparation can leave the local HTTP pool idle between requests.
+  server.keepAliveTimeout = 60_000;
+  wsHandle = attachWebSocketServer(server, {
+    subscriberFactory: redisHarness.createSubscriberMock
   });
 
   const baseUrl = `http://localhost:${serverPort}`;
@@ -1133,10 +1191,10 @@ async function runTests() {
         body: JSON.stringify({ timeline: ghostTimeline })
       });
       const ghostJson = (await ghostRes.json()) as any;
-      assert(ghostJson.data?.validation?.valid === false, "Missing physical media file on disk rejected");
+      assert(ghostJson.data?.validation?.valid === false, "Missing physical media object rejected");
       assert(
-        ghostJson.data?.validation?.errors?.some((e: string) => e.includes("missing on disk")),
-        "Error message explicitly identifies missing disk file"
+        ghostJson.data?.validation?.errors?.some((e: string) => e.includes("was not found in S3 storage")),
+        "Error message explicitly identifies missing S3 media object"
       );
       // Clean up ghost asset doc
       await mediaAssetsCol28.deleteOne({ _id: ghostAssetId });
@@ -2375,8 +2433,12 @@ async function runTests() {
 
       // 39.13 Cancellation
       let delayResolve: ((val: any) => void) | null = null;
+      let cancelMockReleased = false;
       setMockWorkerHandler(async (req) => {
         if (req.type === "transcribe") {
+          if (cancelMockReleased) {
+            return { id: req.id, type: "transcribe", success: true, segments: [] };
+          }
           return new Promise((resolve) => {
             delayResolve = resolve;
           });
@@ -2408,6 +2470,7 @@ async function runTests() {
       assert(!isTranscriptionActive(cancelAsset.assetId), "isTranscriptionActive returns false immediately after cancellation");
 
       // Release delayed worker if still pending
+      cancelMockReleased = true;
       if (delayResolve) {
         (delayResolve as any)({ id: "dummy", type: "transcribe", success: true, segments: [] });
       }
@@ -2800,8 +2863,9 @@ frame=    3 fps=0.0 q=-0.0 Lsize=N/A time=00:00:03.04 bitrate=N/A
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ threshold: 0.7 })
       });
-      assert(replacementRes.status === 200, "Replacement request with different parameters returns 200 OK");
-      const replacementData = ((await replacementRes.json()) as { data: any }).data;
+      const replacementJson = (await replacementRes.json()) as { data?: any; error?: string };
+      assert(replacementRes.status === 200, `Replacement request with different parameters returns 200 OK (got ${replacementRes.status}: ${replacementJson.error})`);
+      const replacementData = replacementJson.data;
       assert(replacementData.status === "completed", "Replacement analysis completed successfully");
       assert(replacementData.parameters.threshold === 0.7, "Replacement analysis reflects new threshold 0.7");
 
@@ -5307,20 +5371,22 @@ frame=    3 fps=0.0 q=-0.0 Lsize=N/A time=00:00:03.04 bitrate=N/A
 
       const readOnlyRegistry = createReadOnlyToolRegistry();
       const allToolDefs = readOnlyRegistry.listTools();
-      assert(allToolDefs.length === 6, "Read-only tool registry has exactly 6 tools registered");
+      assert(allToolDefs.length === 8, "Read-only tool registry has exactly 8 tools registered");
 
       const registeredNames = allToolDefs.map((t) => t.name).sort();
       const expectedNames = [
         "get_project_context",
         "get_timeline",
+        "inspect_scene_frames",
         "list_project_assets",
+        "search_beats",
         "search_scenes",
         "search_silence",
         "search_speech"
       ].sort();
       assert(
         JSON.stringify(registeredNames) === JSON.stringify(expectedNames),
-        "Tool registry contains exactly the 6 defined read-only inspection tools"
+        "Tool registry contains exactly the 8 defined read-only inspection tools"
       );
 
       for (const t of allToolDefs) {
@@ -6963,15 +7029,2564 @@ frame=    3 fps=0.0 q=-0.0 Lsize=N/A time=00:00:03.04 bitrate=N/A
       const bugReq = await createAgentRequest(proj46BugId, { prompt: "Test provider failure transition" });
       assert(bugReq.status === "queued", "Request initially queued");
 
-      const failedExecReq = await executeAgentRequest(proj46BugId, bugReq.id);
-      assert(failedExecReq.status === "failed", "Request cleanly transitioned to 'failed'");
-      assert(failedExecReq.error && failedExecReq.error.includes("GEMINI_API_KEY"), "Error records missing Gemini configuration");
-      const dbBugDoc = await agentRequestsCol.findOne({ requestId: bugReq.id });
-      assert(dbBugDoc?.status === "failed", "Database reflects status 'failed' (not stuck in 'queued')");
+      const savedGeminiKey46 = process.env.GEMINI_API_KEY;
+      delete process.env.GEMINI_API_KEY;
+      try {
+        const failedExecReq = await executeAgentRequest(proj46BugId, bugReq.id);
+        assert(failedExecReq.status === "failed", "Request cleanly transitioned to 'failed'");
+        assert(failedExecReq.error && failedExecReq.error.includes("GEMINI_API_KEY"), "Error records missing Gemini configuration");
+        const dbBugDoc = await agentRequestsCol.findOne({ requestId: bugReq.id });
+        assert(dbBugDoc?.status === "failed", "Database reflects status 'failed' (not stuck in 'queued')");
+      } finally {
+        if (savedGeminiKey46 !== undefined) process.env.GEMINI_API_KEY = savedGeminiKey46;
+      }
 
       await fetch(`${baseUrl}/api/projects/${proj46BugId}`, { method: "DELETE" });
 
+      // ----------------------------------------------------
+      // 47. Target Stack Verification (Strict S3, Presigned Uploads, BullMQ, WebSockets, Gemini Vision)
+      // ----------------------------------------------------
+      console.log("\n[Test 47] Target Stack Verification (S3, BullMQ/Redis, WebSockets, Gemini Vision)");
+      assert(s3ConfigStrictError, "Strict S3 mode throws ObjectStorageConfigurationError when unconfigured");
+      assert(redisConfigStrictError, "Strict Redis mode throws RedisConfigurationError when unconfigured");
 
+      // 47.1 Create test project and execute direct browser-to-S3 presigned upload flow
+      const p47Res = await fetch(`${baseUrl}/api/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Target Stack Project 47" })
+      });
+      const p47Json = await p47Res.json();
+      const proj47Id = p47Json.data.id;
+
+      const mp4Bytes = fs.readFileSync(validMp4Path);
+      const presignRes = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads/presign`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "stack_source.mp4",
+          size: mp4Bytes.length,
+          mimeType: "video/mp4"
+        })
+      });
+      const presignJson = await presignRes.json();
+      assert(presignRes.status === 200 && Boolean(presignJson.data?.presignedUrl), "POST /uploads/presign issues presigned S3 PUT URL");
+
+      const directPutRes = await globalThis.fetch(presignJson.data.presignedUrl, {
+        method: "PUT",
+        headers: presignJson.data.headers,
+        body: mp4Bytes
+      });
+      assert(directPutRes.ok, "Direct HTTP PUT to S3 presigned URL succeeds");
+      assert(mockS3.objects.has(presignJson.data.s3Key), "Mock S3 server holds uploaded object under exact s3Key");
+
+      const completeRes = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads/${presignJson.data.uploadId}/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      const completeJson = await completeRes.json();
+      assert(completeRes.status === 201 && Boolean(completeJson.data?.id), "POST /uploads/:id/complete probes & registers S3 asset");
+      const asset47Id = completeJson.data.id;
+
+      // Verify HTTP 206 byte range streaming from S3 + presigned GET endpoint
+      const rangeRes47 = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/${asset47Id}/stream`, {
+        headers: { Range: "bytes=0-127" }
+      });
+      assert(rangeRes47.status === 206, "Media streaming supports HTTP 206 Partial Content directly from S3");
+      const rangeBuf47 = await rangeRes47.arrayBuffer();
+      assert(rangeBuf47.byteLength === 128, "HTTP 206 returned exact 128-byte range slice from S3");
+
+      const presignGetRes47 = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/${asset47Id}/presign`);
+      const presignGetJson47 = await presignGetRes47.json();
+      assert(presignGetRes47.status === 200 && Boolean(presignGetJson47.data?.presignedUrl), "GET /media/:assetId/presign returns presigned S3 GET URL");
+
+      // 47.1b Resumable Multi-Part S3 Upload (>5MB padded MP4), Interrupt/Resume, Idempotency & Legacy Local Path Fallback
+      const freePadSize = 5 * 1024 * 1024 + 512;
+      const padAtom = Buffer.alloc(freePadSize);
+      padAtom.writeUInt32BE(freePadSize, 0);
+      padAtom.write("free", 4);
+      const multiPartMp4 = Buffer.concat([mp4Bytes, padAtom]);
+      const multiFingerprint = `mp4:${multiPartMp4.length}:47b`;
+
+      const mpInitRes = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "multipart_resumable.mp4",
+          size: multiPartMp4.length,
+          mimeType: "video/mp4",
+          fingerprint: multiFingerprint
+        })
+      });
+      const mpInitJson = await mpInitRes.json();
+      assert(
+        mpInitRes.status === 201 && mpInitJson.data?.totalParts === 2 && mpInitJson.data?.uploadedParts.length === 0,
+        "Resumable multipart init creates 2-part S3 upload manifest"
+      );
+
+      const mpUploadId = mpInitJson.data.uploadId;
+      const partBytesSize = mpInitJson.data.partBytes;
+      const part1Presign = await (
+        await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads/${mpUploadId}/parts/1/presign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        })
+      ).json();
+      const putPart1 = await globalThis.fetch(part1Presign.data.presignedUrl, {
+        method: "PUT",
+        body: multiPartMp4.subarray(0, partBytesSize)
+      });
+      assert(putPart1.ok, "Multipart part 1 PUT to S3 succeeds");
+
+      // Premature finalize before part 2 must return 409 Conflict cleanly
+      const prematureComplete = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads/${mpUploadId}/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      assert(prematureComplete.status === 409, "Completing multipart upload with missing part returns 409 Conflict");
+
+      // Simulate browser reopen / resume by calling init with same fingerprint
+      const mpResumeRes = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "multipart_resumable.mp4",
+          size: multiPartMp4.length,
+          mimeType: "video/mp4",
+          fingerprint: multiFingerprint
+        })
+      });
+      const mpResumeJson = await mpResumeRes.json();
+      assert(
+        mpResumeRes.status === 200 && JSON.stringify(mpResumeJson.data?.uploadedParts) === JSON.stringify([1]),
+        "Resuming multipart session reports already-uploaded part 1 without retransmission"
+      );
+
+      // Upload remaining part 2 and complete
+      const part2Presign = await (
+        await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads/${mpUploadId}/parts/2/presign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        })
+      ).json();
+      const putPart2 = await globalThis.fetch(part2Presign.data.presignedUrl, {
+        method: "PUT",
+        body: multiPartMp4.subarray(partBytesSize)
+      });
+      assert(putPart2.ok, "Multipart part 2 PUT to S3 succeeds");
+
+      const mpComplete1 = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads/${mpUploadId}/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      const mpCompleteJson1 = await mpComplete1.json();
+      assert(mpComplete1.status === 201 && Boolean(mpCompleteJson1.data?.id), "Multipart /complete assembles S3 object and registers asset");
+
+      // Idempotent duplicate /complete returns same asset
+      const mpComplete2 = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads/${mpUploadId}/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      const mpCompleteJson2 = await mpComplete2.json();
+      assert(
+        mpComplete2.status === 200 && mpCompleteJson2.data?.id === mpCompleteJson1.data?.id,
+        "Duplicate /complete is idempotent and returns original asset"
+      );
+
+      // Verify cancel/abort cleans up multipart session
+      const abortInit = await (
+        await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "abort_me.mp4", size: 1024, mimeType: "video/mp4", fingerprint: "abort-test" })
+        })
+      ).json();
+      const delUploadRes = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/uploads/${abortInit.data.uploadId}`, {
+        method: "DELETE"
+      });
+      assert(delUploadRes.status === 204, "DELETE /media/uploads/:id aborts and removes resumable upload");
+
+      // Verify legacy pre-S3 local media doc without s3Key streams via local path
+      const legacyFileName = "legacy_local_pre_s3.mp4";
+      fs.copyFileSync(validMp4Path, resolveStoredFilePath(proj47Id, legacyFileName));
+      const legacyId = new ObjectId();
+      await getDB().collection("media_assets").insertOne({
+        _id: legacyId,
+        projectId: proj47Id,
+        originalName: "legacy_local.mp4",
+        storedFileName: legacyFileName,
+        fileSize: mp4Bytes.length,
+        mimeType: "video/mp4",
+        duration: 2,
+        width: 320,
+        height: 240,
+        frameRate: "30",
+        videoCodec: "h264",
+        audioCodec: "aac",
+        format: "mp4",
+        createdAt: new Date()
+      });
+      const legacyStreamRes = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/${legacyId.toHexString()}/stream`);
+      assert(legacyStreamRes.status === 200, "Legacy local asset without s3Key streams cleanly via local path");
+
+      // 47.2 Authenticated WebSocket upgrade + Redis Pub/Sub real-time event delivery
+      const unauthWsStatus = await new Promise<number>((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${serverPort}/ws?projectId=${proj47Id}`);
+        ws.on("unexpected-response", (_req, res) => resolve(res.statusCode || 0));
+        ws.on("error", () => resolve(401));
+      });
+      assert(unauthWsStatus === 401, "Unauthenticated /ws upgrade rejected with HTTP 401");
+
+      const receivedWsEvents: Array<Record<string, unknown>> = [];
+      const ws47 = new WebSocket(`ws://127.0.0.1:${serverPort}/ws?projectId=${proj47Id}`, {
+        headers: { cookie: sessionCookie }
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("WebSocket connect timeout")), 4000);
+        ws47.on("message", async (raw) => {
+          const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+          receivedWsEvents.push(parsed);
+          if (parsed.type === "ws:connected") {
+            await publishProjectEvent({
+              type: "render:update",
+              projectId: proj47Id,
+              jobId: "job_ws_47",
+              status: "rendering",
+              progress: 42
+            });
+            await publishProjectEvent({
+              type: "agent:update",
+              projectId: proj47Id,
+              requestId: "req_ws_47",
+              status: "awaiting_approval"
+            });
+          } else if (receivedWsEvents.some((e) => e.type === "render:update") && receivedWsEvents.some((e) => e.type === "agent:update")) {
+            clearTimeout(timeout);
+            resolve();
+          }
+        });
+        ws47.on("error", (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+      });
+      ws47.close();
+      assert(receivedWsEvents.some((e) => e.type === "render:update" && e.progress === 42), "WebSocket delivered live render:update via Redis Pub/Sub");
+      assert(receivedWsEvents.some((e) => e.type === "agent:update" && e.status === "awaiting_approval"), "WebSocket delivered live agent:update via Redis Pub/Sub");
+
+      // 47.3 Gemini Vision: inspect_scene_frames tool + inlineData image parts
+      const fakeSceneAnalysisId = new ObjectId().toHexString();
+      const fakeFramePath = resolveSceneFramePath(proj47Id, asset47Id, fakeSceneAnalysisId, "sc_vision_0");
+      const minimalJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+      fs.writeFileSync(fakeFramePath, minimalJpg);
+      await getDB().collection("scene_detections").insertOne({
+        _id: new ObjectId(fakeSceneAnalysisId),
+        projectId: proj47Id,
+        assetId: asset47Id,
+        status: "completed",
+        parameters: { threshold: 0.3, minSceneDuration: 1, maxScenes: 50 },
+        scenes: [
+          {
+            id: "sc_vision_0",
+            index: 0,
+            start: 0,
+            end: 2,
+            duration: 2,
+            representativeTimestamp: 1,
+            frameAvailable: true
+          }
+        ],
+        sceneCount: 1,
+        videoDuration: 2,
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+
+      const visionRegistry = createReadOnlyToolRegistry();
+      assert(visionRegistry.hasTool("inspect_scene_frames"), "Read-only tool registry includes inspect_scene_frames");
+
+      const visionContext = new DefaultAgentExecutionContext({
+        requestId: "req_vision_47",
+        projectId: proj47Id,
+        prompt: "What happens visually in scene 0?",
+        limits: { maxIterations: 3, maxToolCalls: 3, timeoutMs: 5000 },
+        signal: new AbortController().signal
+      });
+      const visionToolOut = await inspectSceneFramesTool.execute({ assetId: asset47Id, maxFrames: 2 }, visionContext);
+      assert(visionToolOut.status === "completed" && visionToolOut.inspectedFrames.length === 1, "inspect_scene_frames loads scene JPEG frame metadata");
+      assert((visionContext.visualFrames?.length ?? 0) === 1, "inspect_scene_frames populates transient context.visualFrames");
+
+      let capturedContents: unknown = null;
+      const mockVisionGemini: GeminiClientLike = {
+        models: {
+          async generateContent(params) {
+            capturedContents = params.contents;
+            return {
+              text: JSON.stringify({
+                decisionType: "finish",
+                result: { summary: "Inspected scene 0 frame." }
+              })
+            };
+          }
+        }
+      };
+      const visionProvider = new GeminiPlanProvider(
+        { apiKey: "test-key", model: "gemini-2.5-flash", timeoutMs: 3000, maxOutputTokens: 1024, temperature: 0 },
+        visionRegistry,
+        mockVisionGemini
+      );
+      const visionStep = await visionProvider.generateStep(visionContext);
+      assert(visionStep.type === "finish", "GeminiPlanProvider completes multimodal step with inspected frame");
+      const contentArr = Array.isArray(capturedContents) ? (capturedContents as Array<{ parts?: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> }>) : [];
+      assert(
+        Boolean(contentArr[0]?.parts?.some((p) => p.inlineData?.mimeType === "image/jpeg" && p.inlineData?.data.length > 0)),
+        "GeminiPlanProvider attaches inspected keyframes as multimodal inlineData image/jpeg parts"
+      );
+
+      // 47.3b Mono/Mixed Speaker Diarization, Late Hooks/Reasons & Reference Style Analysis
+      const synthSampleRate = 16000;
+      const pcm = new Int16Array(synthSampleRate * 8); // 8 seconds
+      // 0..2s: Speaker A (~110Hz pulse/sine)
+      for (let i = 0; i < synthSampleRate * 2; i++) {
+        pcm[i] = Math.round(9000 * Math.sin((2 * Math.PI * 110 * i) / synthSampleRate));
+      }
+      // 2..4s: Speaker B (~240Hz + harmonic)
+      for (let i = synthSampleRate * 2; i < synthSampleRate * 4; i++) {
+        pcm[i] = Math.round(
+          7500 * Math.sin((2 * Math.PI * 240 * i) / synthSampleRate) +
+          3000 * Math.sin((2 * Math.PI * 720 * i) / synthSampleRate)
+        );
+      }
+      // 4..6s: Quiet section (zeros)
+      // 6..8s: Overlapping switch (first half 110Hz, second half 240Hz)
+      for (let i = synthSampleRate * 6; i < synthSampleRate * 7; i++) {
+        pcm[i] = Math.round(9000 * Math.sin((2 * Math.PI * 110 * i) / synthSampleRate));
+      }
+      for (let i = synthSampleRate * 7; i < synthSampleRate * 8; i++) {
+        pcm[i] = Math.round(9000 * Math.sin((2 * Math.PI * 240 * i) / synthSampleRate));
+      }
+      const diarizedSegs = diarizeMonoPcmSegments(pcm, [
+        { id: 0, start: 0, end: 2, text: "Opening line from host" },
+        { id: 1, start: 2, end: 4, text: "Reply from guest" },
+        { id: 2, start: 4, end: 6, text: "Quiet pause" },
+        { id: 3, start: 6, end: 8, text: "Overlapping cross talk" }
+      ]);
+      assert(diarizedSegs[0].speaker === "Speaker 1" && diarizedSegs[0].state === "assigned", "Mono diarizer assigns Speaker 1 to first voice");
+      assert(diarizedSegs[1].speaker === "Speaker 2" && diarizedSegs[1].state === "assigned", "Mono diarizer separates distinct second speaker into Speaker 2");
+      assert(diarizedSegs[2].state === "quiet" && diarizedSegs[2].speaker === "Unknown", "Mono diarizer classifies quiet interval as quiet/Unknown");
+      assert(diarizedSegs[3].state === "overlap" && diarizedSegs[3].speaker === "Overlap", "Mono diarizer detects multi-speaker overlap within a cue");
+
+      // Late hook discovery & explicit selection reasons
+      const lateHooks = shortlistHighlights([
+        { id: 0, start: 0, end: 5, text: "Welcome everyone to this video session." },
+        { id: 1, start: 5, end: 11, text: "Today we are checking settings on the desk." },
+        { id: 2, start: 45, end: 53, text: "Why does almost every editor make this surprising mistake?" },
+        { id: 3, start: 53, end: 62, text: "Fixing that timeline rule cuts export time in half." }
+      ]);
+      assert(lateHooks.length >= 1 && lateHooks[0].start >= 40 && lateHooks[0].type === "hook", "shortlistHighlights prioritizes strong mid/late hook beyond the opening");
+      assert(Boolean(lateHooks[0].reason && /hook/i.test(lateHooks[0].reason)), "Highlight includes explicit grounded selection reason");
+      const chaptersWithReason = discoverChapters([
+        { id: 0, start: 0, end: 21, text: "Introduction to project setup." },
+        { id: 1, start: 22, end: 26, text: "Next let's trim the repeated takes cleanly." }
+      ]);
+      assert(chaptersWithReason.length === 2 && Boolean(chaptersWithReason[1].reason), "Chapters include explicit segmentation reason");
+
+      // End-to-end API speakers POST/GET/PATCH & reference-style analysis
+      const spMediaRes = await fetch(`${baseUrl}/api/projects/${proj47Id}/media`, {
+        method: "POST",
+        body: (() => {
+          const fd = new FormData();
+          fd.append("file", new Blob([fs.readFileSync(videoWithAudioPath)]), "sp_video.mp4");
+          return fd;
+        })()
+      });
+      const spAssetId = (await spMediaRes.json()).data.id;
+      await fetch(`${baseUrl}/api/projects/${proj47Id}/media/${spAssetId}/audio/extract`, { method: "POST" });
+      fs.writeFileSync(
+        resolveAssetTranscriptPath(proj47Id, spAssetId),
+        JSON.stringify({
+          language: "en",
+          duration: 2,
+          segments: [{ id: 0, start: 0, end: 1.8, text: "Sample speaker test cue." }],
+          text: "Sample speaker test cue."
+        })
+      );
+      await getDB().collection("transcriptions").updateOne(
+        { projectId: proj47Id, assetId: spAssetId },
+        { $set: { projectId: proj47Id, assetId: spAssetId, status: "completed", parameters: { modelName: "small" }, createdAt: new Date(), updatedAt: new Date() } },
+        { upsert: true }
+      );
+      const spPostRes = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/${spAssetId}/speakers`, { method: "POST" });
+      const spPostJson = await spPostRes.json();
+      assert(spPostRes.status === 200 && spPostJson.data?.status === "completed", "POST /media/:assetId/speakers completes diarization");
+
+      const spPatchRes = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/${spAssetId}/speakers`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ overrides: [{ segmentId: 0, speaker: "Host" }] })
+      });
+      const spPatchJson = await spPatchRes.json();
+      assert(
+        spPatchRes.status === 200 &&
+        spPatchJson.data?.segments?.[0]?.speaker === "Host" &&
+        spPatchJson.data?.segments?.[0]?.manualOverride === true,
+        "PATCH /media/:assetId/speakers persists manual speaker correction"
+      );
+
+      const refStyleRes = await fetch(`${baseUrl}/api/projects/${proj47Id}/media/${asset47Id}/reference-style`);
+      const refStyleJson = await refStyleRes.json();
+      assert(
+        refStyleRes.status === 200 &&
+        typeof refStyleJson.data?.medianShotDuration === "number" &&
+        Boolean(refStyleJson.data?.suggestedCaptionStyle?.look) &&
+        refStyleJson.data?.provenance?.usesExternalAssets === false,
+        "GET /media/:assetId/reference-style returns structured pacing, style recommendations, and provenance"
+      );
+
+      // 47.4 Cascade S3 object cleanup on project deletion
+      assert((await headObject(presignJson.data.s3Key)) !== null, "S3 object exists prior to project delete");
+      const del47Res = await fetch(`${baseUrl}/api/projects/${proj47Id}`, { method: "DELETE" });
+      assert(del47Res.status === 200, "DELETE /api/projects/:id succeeds");
+      assert((await headObject(presignJson.data.s3Key)) === null, "Deleting project cascades deletion of project objects in S3");
+
+      // =========================================================================
+      // 48. Audio NR & Loudness Normalization + Pre-Edit Version + Master-Derived Editable Shorts
+      // =========================================================================
+      console.log("\n--- Testing Audio Cleanup/Loudness, Auto Pre-Edit Version, and Master-Derived Shorts ---");
+      const proj48Res = await fetch(`${baseUrl}/api/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Section 48 Verification Project" })
+      });
+      const proj48Json = await proj48Res.json();
+      assert(proj48Res.status === 201 && Boolean(proj48Json.data?.id), "Creates isolated Section 48 project");
+      const proj48Id: string = proj48Json.data.id;
+
+      // 48.1 Generate 50s 1280x720 noisy quiet-dialogue MP4 + 4s B-roll MP4
+      const main50Path = path.join(tempDir, "agentcut_s48_main50.mp4");
+      const broll4Path = path.join(tempDir, "agentcut_s48_broll4.mp4");
+      const nrOutPath = path.join(tempDir, "agentcut_s48_nr_out.mp4");
+      await execFileAsync(
+        ffmpegPath,
+        [
+          "-nostdin", "-v", "error",
+          "-f", "lavfi", "-i", "testsrc=duration=50:size=1280x720:rate=30",
+          "-f", "lavfi", "-i", "sine=frequency=440:duration=50,volume=0.05",
+          "-f", "lavfi", "-i", "anoisesrc=d=50:c=white:a=0.012",
+          "-filter_complex", "[1:a][2:a]amix=inputs=2:duration=shortest[aout]",
+          "-map", "0:v", "-map", "[aout]",
+          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+          "-c:a", "aac", "-ar", "44100", "-ac", "2", "-y", main50Path
+        ]
+      );
+      await execFileAsync(
+        ffmpegPath,
+        [
+          "-nostdin", "-v", "error",
+          "-f", "lavfi", "-i", "color=c=blue:size=1280x720:rate=30:duration=4",
+          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", broll4Path
+        ]
+      );
+      assert(fs.existsSync(main50Path) && fs.existsSync(broll4Path), "Generated 50s main + 4s B-roll fixtures");
+
+      const uploadAsset48 = async (filePath: string, name: string) => {
+        const buf = fs.readFileSync(filePath);
+        const pRes = await fetch(`${baseUrl}/api/projects/${proj48Id}/media/uploads/presign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fileName: name, contentType: "video/mp4", size: buf.length })
+        });
+        const pJson = await pRes.json();
+        await globalThis.fetch(pJson.data.presignedUrl, {
+          method: "PUT",
+          headers: pJson.data.headers,
+          body: buf
+        });
+        const cRes = await fetch(`${baseUrl}/api/projects/${proj48Id}/media/uploads/${pJson.data.uploadId}/complete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+        const cJson = await cRes.json();
+        return cJson.data.id as string;
+      };
+
+      const main48Id = await uploadAsset48(main50Path, "main50.mp4");
+      const broll48Id = await uploadAsset48(broll4Path, "broll4.mp4");
+      assert(Boolean(main48Id) && Boolean(broll48Id), "Uploaded Section 48 main50 and broll4 assets");
+
+      // Measure baseline quiet/noisy input vs FFmpeg NR+loudnorm output
+      const measureVolume = (filePath: string) => {
+        const res = spawnSync(ffmpegPath, ["-i", filePath, "-t", "8", "-af", "volumedetect", "-f", "null", "-"], { encoding: "utf8" });
+        const stderr = `${res.stderr ?? ""}${res.stdout ?? ""}`;
+        const meanMatch = stderr.match(/mean_volume:\s*([-\d.]+)\s*dB/);
+        const maxMatch = stderr.match(/max_volume:\s*([-\d.]+)\s*dB/);
+        return {
+          mean: meanMatch ? Number(meanMatch[1]) : -99,
+          max: maxMatch ? Number(maxMatch[1]) : -99
+        };
+      };
+      const beforeVol = measureVolume(main50Path);
+      const nrArgs = buildFFmpegRenderArgs(
+        {
+          timelineId: "tl-nr-48",
+          projectId: proj48Id,
+          timelineRevision: 1,
+          duration: 8,
+          createdAt: new Date().toISOString(),
+          settings: {
+            width: 1280,
+            height: 720,
+            frameRate: 30
+          },
+          output: {
+            format: "mp4",
+            videoCodec: "libx264",
+            audioCodec: "aac",
+            pixelFormat: "yuv420p",
+            preset: "ultrafast",
+            crf: 23
+          },
+          audioMix: {
+            dialogue: 1,
+            music: 0.3,
+            fadeIn: 0,
+            fadeOut: 0,
+            duck: false,
+            speech: [],
+            noiseReduction: true,
+            normalizeLoudness: true
+          },
+          tracks: [{ trackId: "v1", trackName: "Video 1", type: "video", enabled: true, clipCount: 1 }],
+          videoClips: [{
+            clipId: "v-nr-1",
+            trackId: "v1",
+            assetId: main48Id,
+            resolvedFilePath: main50Path,
+            sourceStart: 0,
+            sourceEnd: 8,
+            timelineStart: 0,
+            timelineEnd: 8,
+            duration: 8,
+            hasAudio: true,
+            mediaType: "video"
+          }],
+          audioClips: []
+        } as unknown as Parameters<typeof buildFFmpegRenderArgs>[0],
+        nrOutPath
+      );
+      const filterIdx48 = nrArgs.indexOf("-filter_complex");
+      const filterStr48 = filterIdx48 >= 0 ? nrArgs[filterIdx48 + 1] : "";
+      assert(
+        filterStr48.includes("afftdn") && filterStr48.includes("loudnorm") && filterStr48.includes("alimiter"),
+        "buildFFmpegRenderArgs emits highpass/afftdn noise reduction + EBU R128 loudnorm + limiter"
+      );
+      const nrRun = spawnSync(ffmpegPath, nrArgs, { stdio: "pipe" });
+      assert(nrRun.status === 0 && fs.existsSync(nrOutPath), "FFmpeg renders NR + loudness-normalized fixture");
+      const afterVol = measureVolume(nrOutPath);
+      assert(
+        afterVol.mean > beforeVol.mean + 5 && afterVol.max <= 0.0,
+        `Audio NR + loudness normalized quiet speech (${beforeVol.mean}dB -> ${afterVol.mean}dB, peak ${afterVol.max}dB <= 0dB)`
+      );
+
+      // 48.2 Put initial Master Timeline with a repeated take segment AND verify auto pre-edit version snapshot on Agent Approval
+      const initMasterRes = await fetch(`${baseUrl}/api/projects/${proj48Id}/timeline`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          settings: {
+            width: 1280, height: 720, frameRate: 30,
+            floatingCaptions: true,
+            captionStyle: { look: "pop", entrance: "pop", font: "Verdana", accent: "#ffdf56", size: 5, position: 82, duration: 250, outline: 3, background: false },
+            audioMix: { dialogue: 1, music: 0.3, fadeIn: 0, fadeOut: 0, duck: false, speech: [], noiseReduction: true, normalizeLoudness: true }
+          },
+          tracks: [
+            {
+              id: "v1", index: 0, name: "Video 1", type: "video", enabled: true,
+              clips: [
+                { id: "take-good-1", trackId: "v1", assetId: main48Id, sourceStart: 0, sourceEnd: 16, timelineStart: 0, name: "Moment 1" },
+                { id: "take-repeat", trackId: "v1", assetId: main48Id, sourceStart: 0, sourceEnd: 6, timelineStart: 16, name: "Repeated Take" },
+                { id: "take-good-2", trackId: "v1", assetId: main48Id, sourceStart: 18, sourceEnd: 34, timelineStart: 22, name: "Moment 2" },
+                { id: "take-good-3", trackId: "v1", assetId: main48Id, sourceStart: 35, sourceEnd: 50, timelineStart: 38, name: "Moment 3" }
+              ]
+            },
+            {
+              id: "b1", index: 1, name: "B-roll", type: "video", role: "broll", enabled: true,
+              clips: [
+                { id: "broll-cut-1", trackId: "b1", assetId: broll48Id, sourceStart: 0, sourceEnd: 4, timelineStart: 24, name: "Cutaway over Moment 2" }
+              ]
+            },
+            { id: "a1", index: 2, name: "Audio 1", type: "audio", enabled: true, clips: [] }
+          ]
+        })
+      });
+      const initMasterJson = await initMasterRes.json();
+      assert(
+        initMasterRes.status === 200 && initMasterJson.data?.revision === 1,
+        `Initial Section 48 master timeline created at rev 1 (got ${initMasterRes.status}: ${JSON.stringify(initMasterJson).slice(0, 200)})`
+      );
+
+      // Create awaiting_approval agent request that deletes the repeated take ("take-repeat") + shifts or edits caption
+      const preEditReqId = crypto.randomUUID();
+      const preEditOps = [
+        {
+          id: "op-del-repeat",
+          type: "delete_clip" as const,
+          trackId: "v1",
+          clipId: "take-repeat",
+          params: {},
+          description: "Remove repeated take"
+        },
+        {
+          id: "op-move-2",
+          type: "move_clip" as const,
+          trackId: "v1",
+          clipId: "take-good-2",
+          timeRange: { timelineStart: 16 },
+          params: { newTimelineStart: 16 },
+          description: "Close gap on Moment 2"
+        },
+        {
+          id: "op-move-broll",
+          type: "move_clip" as const,
+          trackId: "b1",
+          clipId: "broll-cut-1",
+          timeRange: { timelineStart: 18 },
+          params: { newTimelineStart: 18 },
+          description: "Keep B-roll cutaway aligned with Moment 2"
+        },
+        {
+          id: "op-move-3",
+          type: "move_clip" as const,
+          trackId: "v1",
+          clipId: "take-good-3",
+          timeRange: { timelineStart: 32 },
+          params: { newTimelineStart: 32 },
+          description: "Close gap on Moment 3"
+        }
+      ];
+      const preEditPlanHash = computePlanHash({
+        planId: preEditReqId,
+        requestId: preEditReqId,
+        projectId: proj48Id,
+        targetTimelineRevision: 1,
+        operations: preEditOps
+      });
+      await getDB().collection("agent_requests").insertOne({
+        _id: new ObjectId(),
+        requestId: preEditReqId,
+        projectId: proj48Id,
+        prompt: "Remove repeated takes",
+        status: "awaiting_approval",
+        editingPlan: {
+          id: preEditReqId,
+          requestId: preEditReqId,
+          projectId: proj48Id,
+          summary: "Remove repeated take and close gap",
+          targetTimelineRevision: 1,
+          operations: preEditOps,
+          warnings: [],
+          assumptions: [],
+          evidence: [],
+          status: "proposed",
+          planHash: preEditPlanHash,
+          createdAt: new Date().toISOString()
+        },
+        events: [],
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+
+      const appRes48 = await approveAgentRequest(
+        proj48Id,
+        preEditReqId,
+        {
+          planHash: preEditPlanHash,
+          expectedTimelineRevision: 1
+        }
+      );
+      assert(appRes48.timeline.revision === 2, "Agent execution removes repeated take and commits master rev 2");
+
+      // Verify pre-edit version snapshot (rev 1) was automatically saved and restores cleanly
+      const verRes48 = await fetch(`${baseUrl}/api/projects/${proj48Id}/timeline/versions`);
+      const verJson48 = await verRes48.json();
+      const preEditVer = (verJson48.data as Array<{ _id: string; revision: number }>).find((v) => v.revision === 1);
+      assert(verRes48.status === 200 && Boolean(preEditVer?._id), "Pre-edit version snapshot (rev 1) auto-saved before agent commit");
+
+      // Verify restore pre-edit version -> restores 4 base clips (with take-repeat), then re-save rev 2 edited state for Shorts derivation
+      const restoreRes48 = await fetch(`${baseUrl}/api/projects/${proj48Id}/timeline/versions/${preEditVer!._id}/restore`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ revision: 2 })
+      });
+      const restoreJson48 = await restoreRes48.json();
+      assert(
+        restoreRes48.status === 200 &&
+        restoreJson48.data?.tracks?.[0]?.clips?.some((c: { id: string }) => c.id === "take-repeat"),
+        "Restoring pre-edit saved version brings back pre-agent timeline exactly"
+      );
+      await fetch(`${baseUrl}/api/projects/${proj48Id}/timeline`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tracks: appRes48.timeline.tracks, settings: appRes48.timeline.settings })
+      });
+
+      // Seed transcript on disk & Mongo with distinct moments for Shorts scoring
+      const tx48Path = resolveAssetTranscriptPath(proj48Id, main48Id);
+      fs.mkdirSync(path.dirname(tx48Path), { recursive: true });
+      const tx48Payload = {
+        language: "en",
+        duration: 50,
+        segments: [
+          { id: 0, start: 0.5, end: 14.5, text: "First big reveal right at the start of the story!", confidence: 0.96, words: [{ start: 0.5, end: 1.1, word: "First" }, { start: 1.2, end: 2.0, word: "big" }] },
+          { id: 1, start: 19, end: 33, text: "Why does this breakdown work? Here is the key proof!", confidence: 0.97, words: [{ start: 19, end: 19.6, word: "Why" }] },
+          { id: 2, start: 36, end: 49, text: "Three concrete steps you should try right away?", confidence: 0.95, words: [{ start: 36, end: 36.8, word: "Three" }] }
+        ]
+      };
+      fs.writeFileSync(tx48Path, JSON.stringify(tx48Payload));
+      await getDB().collection("transcriptions").insertOne({
+        _id: new ObjectId(),
+        projectId: proj48Id,
+        assetId: main48Id,
+        status: "completed",
+        model: "test-fixture",
+        duration: 50,
+        language: "en",
+        transcript: tx48Payload,
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+
+      let approvedMasterRevision: number | undefined;
+      let liveShortsWarning: string | undefined;
+      if (process.env.AGENTCUT_VERIFY_LIVE_GEMINI === "1") {
+        const projectUrl = `${baseUrl}/api/projects/${proj48Id}`;
+        const json = { "Content-Type": "application/json" };
+        const response = await fetch(`${projectUrl}/agent/requests?execute=sync`, {
+          method: "POST",
+          headers: json,
+          body: JSON.stringify({
+            prompt: "Tighten the first 15 seconds, remove repeated takes, add B-roll where it helps explain the story, and create three YouTube Shorts."
+          })
+        });
+        const payload = await response.json();
+        const request = payload.data;
+        const plan = request?.editingPlan;
+        liveShortsWarning = plan?.warnings?.find((warning: string) => warning.startsWith("Shorts preflight found "));
+        console.log("[Live rehearsal]", JSON.stringify({
+          http: response.status, status: request?.status, error: request?.error ?? payload.error,
+          operations: plan?.operations?.map((operation: { type: string }) => operation.type),
+          warnings: plan?.warnings
+        }));
+        assert(Boolean(request?.status === "awaiting_approval" && plan?.planHash), "Live Gemini proposes a reviewable edit");
+        if (request?.status === "awaiting_approval" && plan?.planHash) {
+          const approval = await fetch(`${projectUrl}/agent/requests/${request.id}/approve`, {
+            method: "POST",
+            headers: json,
+            body: JSON.stringify({ planHash: plan.planHash, expectedTimelineRevision: plan.targetTimelineRevision })
+          });
+          const approved = await approval.json();
+          approvedMasterRevision = approved.data?.timeline?.revision;
+          assert(approval.ok && Boolean(approved.data?.timeline), "Live Gemini plan applies through the approval API", String(approved.error ?? approval.status));
+        }
+      }
+
+      // 48.3 Generate 3 Master-Derived Portrait Shorts
+      const genShortsRes = await fetch(`${baseUrl}/api/projects/${proj48Id}/shorts/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ count: 3 })
+      });
+      const genShortsJson = await genShortsRes.json();
+      if (approvedMasterRevision !== undefined) {
+        assert(liveShortsWarning?.includes(`found ${genShortsJson.data?.shorts?.length} of 3`) === true,
+          "Live approval preflight count matches the generated Shorts");
+        assert(genShortsJson.data?.shorts?.length > 0 && genShortsJson.data.shorts.every(
+          (short: { masterRevision: number }) => short.masterRevision === approvedMasterRevision
+        ), "Every generated Short derives from the approved live Gemini revision");
+      }
+      assert(
+        (genShortsRes.status === 200 || genShortsRes.status === 201) && genShortsJson.data?.shorts?.length === 3,
+        `POST /shorts/generate creates 3 editable portrait Shorts (status ${genShortsRes.status}, got ${genShortsJson.data?.shorts?.length})`
+      );
+      const shorts48 = genShortsJson.data.shorts as Array<{
+        id: string; index: number; reason: string; masterStart: number; masterEnd: number;
+        timeline: { tracks: Array<{ role?: string; clips: Array<{ id: string; timelineStart: number; sourceStart: number; sourceEnd: number }> }>; settings: { width: number; height: number; floatingCaptions?: boolean; captionStyle?: { font?: string }; cropXOffset?: number } };
+      }>;
+      const allShortBaseIds = shorts48.flatMap((s) => s.timeline.tracks.filter((t) => !t.role).flatMap((t) => t.clips.map((c) => c.id)));
+      assert(!allShortBaseIds.some((id) => id.includes("take-repeat")), "Removed repeated take stays excluded from derived Shorts");
+      assert(
+        shorts48.every((s) => s.timeline.settings.width === 1080 && s.timeline.settings.height === 1920 && Boolean(s.reason)),
+        "Every derived Short is 1080x1920 portrait with selection reason"
+      );
+      assert(
+        shorts48.some((s) => s.timeline.tracks.some((t) => t.role === "broll" && t.clips.length > 0)) &&
+        shorts48.every((s) => s.timeline.settings.floatingCaptions === true && s.timeline.settings.captionStyle?.font === "Verdana"),
+        "Derived Shorts inherit B-roll cutaway overlays and approved master caption styling"
+      );
+
+      // Persist manual pan/reframe edit on Short #1
+      const patchShortRes = await fetch(`${baseUrl}/api/projects/${proj48Id}/shorts/${shorts48[0].id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Short #1 Reframed",
+          timeline: { ...shorts48[0].timeline, settings: { ...shorts48[0].timeline.settings, cropXOffset: 0.35 } }
+        })
+      });
+      const patchShortJson = await patchShortRes.json();
+      assert(
+        patchShortRes.status === 200 && patchShortJson.data?.timeline?.settings?.cropXOffset === 0.35,
+        "PUT /shorts/:shortId persists independent portrait reframe edits"
+      );
+
+      const exportTargets = shorts48.map((short, index) => ({
+        route: `shorts/${short.id}/export`, label: `Short ${index + 1}`, portrait: true
+      }));
+      if (approvedMasterRevision !== undefined) {
+        exportTargets.unshift({ route: "render/jobs", label: "Master", portrait: false });
+      }
+      for (const target of exportTargets) {
+        const expShortRes = await fetch(`${baseUrl}/api/projects/${proj48Id}/${target.route}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+        const expShortJson = await expShortRes.json();
+        const jobId = expShortJson.data?.job?.id ?? expShortJson.data?.id;
+        assert(expShortRes.ok && Boolean(jobId), `Queued ${target.label} render`);
+        if (!expShortRes.ok || !jobId) continue;
+        let shortRenderResult: { status?: string; error?: string } | null = null;
+        const pollShortDeadline = Date.now() + 25000;
+        while (Date.now() < pollShortDeadline) {
+          await new Promise((r) => setTimeout(r, 350));
+          const pRes = await fetch(`${baseUrl}/api/projects/${proj48Id}/render/jobs/${jobId}`);
+          const pJson = await pRes.json();
+          shortRenderResult = pJson.data ?? null;
+          if (shortRenderResult?.status === "completed" || shortRenderResult?.status === "failed" || shortRenderResult?.status === "canceled") {
+            break;
+          }
+        }
+        assert(
+          shortRenderResult?.status === "completed",
+          `Short export render job completes cleanly (status=${shortRenderResult?.status}, error=${shortRenderResult?.error})`
+        );
+        if (shortRenderResult?.status === "completed") {
+          const dlShortRes = await fetch(`${baseUrl}/api/projects/${proj48Id}/render/jobs/${jobId}/download`);
+          assert(dlShortRes.status === 200, `Download returns HTTP 200 (got ${dlShortRes.status})`);
+          const dlShortPath = path.join(tempDir, `agentcut_s48_${jobId}.mp4`);
+          fs.writeFileSync(dlShortPath, Buffer.from(await dlShortRes.arrayBuffer()));
+          const probeShort = await inspectVideo(dlShortPath);
+          assert(
+            (target.portrait ? probeShort.width === 1080 && probeShort.height === 1920 : probeShort.width > probeShort.height) && probeShort.duration >= 5,
+            `Exported ${target.label} MP4 verified via ffprobe (${probeShort.width}x${probeShort.height}, ${probeShort.duration.toFixed(1)}s)`
+          );
+          try { if (fs.existsSync(dlShortPath)) fs.unlinkSync(dlShortPath); } catch {}
+        }
+      }
+
+      // Cleanup Section 48 temp files & project
+      await fetch(`${baseUrl}/api/projects/${proj48Id}`, { method: "DELETE" });
+      try {
+        for (const p of [main50Path, broll4Path, nrOutPath]) {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        }
+      } catch {}
+
+      // =========================================================================
+      // 49. Prompt-First Studio, Roles/Provenance, Beat Detection, A/B Drafts, Locks & Cutaway Ranker
+      // =========================================================================
+      console.log("\n--- Testing Prompt-First Drafts, Provenance, Beat Analysis, Cutaway Ranking & Locks ---");
+      // 49.1 Beat detection honesty: silent PCM -> unreliable, 120 BPM pulse -> ~120 BPM
+      const silentPcm = new Int16Array(16000 * 4);
+      const silentBeats = detectBeatsFromPcm(silentPcm, 16000);
+      assert(silentBeats.reliable === false && silentBeats.beats.length === 0, "Silent audio produces zero fabricated beat markers");
+
+      const pulsePcm = new Int16Array(16000 * 6);
+      for (let b = 0; b < 12; b++) {
+        const startIdx = b * 8000; // every 0.5s = 120 BPM
+        for (let k = 0; k < 1200 && startIdx + k < pulsePcm.length; k++) {
+          pulsePcm[startIdx + k] = Math.round(14000 * Math.sin((2 * Math.PI * 160 * k) / 16000));
+        }
+      }
+      const pulseBeats = detectBeatsFromPcm(pulsePcm, 16000);
+      assert(
+        pulseBeats.reliable === true && pulseBeats.beats.length >= 6 && Math.abs((pulseBeats.bpm ?? 0) - 120) <= 15,
+        `120 BPM onset pulse detected accurately (${pulseBeats.beats.length} peaks, ${pulseBeats.bpm} BPM)`
+      );
+
+      // 49.2 Create isolated project with main video, relevant cutaway, unrelated photo-video, and style reference
+      const proj49Res = await fetch(`${baseUrl}/api/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Section 49 Draft Matrix" })
+      });
+      const proj49Id = (await proj49Res.json()).data.id as string;
+
+      const s49MainPath = path.join(tempDir, "agentcut_s49_talking_head.mp4");
+      const s49RelCutPath = path.join(tempDir, "agentcut_s49_export_dashboard.mp4");
+      const s49UnrelCutPath = path.join(tempDir, "agentcut_s49_sunset_cat.mp4");
+      const s49RefPath = path.join(tempDir, "agentcut_s49_style_ref.mp4");
+
+      spawnSync(ffmpegPath, [
+        "-f", "lavfi", "-i", "testsrc=duration=20:size=1280x720:rate=30",
+        "-f", "lavfi", "-i", "sine=frequency=330:duration=20,volume=0.2",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", s49MainPath
+      ], { stdio: "ignore" });
+      spawnSync(ffmpegPath, [
+        "-f", "lavfi", "-i", "color=c=green:size=1280x720:rate=30:duration=4",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s49RelCutPath
+      ], { stdio: "ignore" });
+      spawnSync(ffmpegPath, [
+        "-f", "lavfi", "-i", "color=c=yellow:size=1280x720:rate=30:duration=4",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s49UnrelCutPath
+      ], { stdio: "ignore" });
+      spawnSync(ffmpegPath, [
+        "-f", "lavfi", "-i", "color=c=purple:size=1280x720:rate=30:duration=6",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s49RefPath
+      ], { stdio: "ignore" });
+
+      const uploadRole49 = async (filePath: string, name: string, role?: string) => {
+        const buf = fs.readFileSync(filePath);
+        const pRes = await fetch(`${baseUrl}/api/projects/${proj49Id}/media/uploads/presign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fileName: name, contentType: "video/mp4", size: buf.length, ...(role ? { role } : {}) })
+        });
+        const pJson = await pRes.json();
+        await globalThis.fetch(pJson.data.presignedUrl, { method: "PUT", headers: pJson.data.headers, body: buf });
+        const cRes = await fetch(`${baseUrl}/api/projects/${proj49Id}/media/uploads/${pJson.data.uploadId}/complete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+        return (await cRes.json()).data as { id: string; role?: string; excludeFromExport?: boolean; createdAt: string; fileSize: number };
+      };
+
+      const main49 = await uploadRole49(s49MainPath, "talking_head.mp4", "main");
+      const relCut49 = await uploadRole49(s49RelCutPath, "export_dashboard_demo.mp4", "cutaway");
+      const unrelCut49 = await uploadRole49(s49UnrelCutPath, "unrelated_vacation_cat.mp4", "cutaway");
+      const ref49 = await uploadRole49(s49RefPath, "reference_pacing.mp4", "reference");
+      assert(ref49.role === "reference" && ref49.excludeFromExport === true, "Reference upload tagged excludeFromExport: true");
+
+      // Role update endpoint
+      const patchRoleRes = await fetch(`${baseUrl}/api/projects/${proj49Id}/media/${relCut49.id}/role`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role: "cutaway" })
+      });
+      assert(patchRoleRes.status === 200 && (await patchRoleRes.json()).data?.role === "cutaway", "PATCH /media/:assetId/role updates asset role");
+
+      // Provenance check: putting a reference asset on the timeline fails validation cleanly
+      const badRefTlRes = await fetch(`${baseUrl}/api/projects/${proj49Id}/timeline`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          settings: { width: 1280, height: 720, frameRate: 30 },
+          tracks: [{
+            id: "v1", index: 0, name: "V1", type: "video", enabled: true,
+            clips: [{ id: "ref-bad", trackId: "v1", assetId: ref49.id, sourceStart: 0, sourceEnd: 3, timelineStart: 0 }]
+          }]
+        })
+      });
+      assert(badRefTlRes.status === 400, "Timeline rejects style reference asset placement with 400 Bad Request");
+
+      // Initialize valid base timeline with main49 only
+      const base49TlRes = await fetch(`${baseUrl}/api/projects/${proj49Id}/timeline`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          settings: { width: 1280, height: 720, frameRate: 30 },
+          tracks: [{
+            id: "v1", index: 0, name: "Video 1", type: "video", enabled: true,
+            clips: [{ id: "main-clip-1", trackId: "v1", assetId: main49.id, sourceStart: 0, sourceEnd: 20, timelineStart: 0, name: "Talking Head" }]
+          }]
+        })
+      });
+      const base49Tl = (await base49TlRes.json()).data;
+      assert(base49TlRes.status === 200 && base49Tl.revision === 1, "Section 49 base timeline initialized at revision 1");
+
+      // Seed transcript for main49 with two distinct openings + no word timings to test honest fallback
+      const tx49Path = resolveAssetTranscriptPath(proj49Id, main49.id);
+      fs.mkdirSync(path.dirname(tx49Path), { recursive: true });
+      const tx49Payload = {
+        language: "en",
+        duration: 20,
+        segments: [
+          { id: 0, start: 0.5, end: 5.5, text: "Many creators struggle with slow export queues on long timelines.", confidence: 0.96 },
+          { id: 1, start: 8.0, end: 18.5, text: "Here is the faster export dashboard result that renders twice as fast!", confidence: 0.97 }
+        ]
+      };
+      fs.writeFileSync(tx49Path, JSON.stringify(tx49Payload));
+      await getDB().collection("transcriptions").insertOne({
+        _id: new ObjectId(), projectId: proj49Id, assetId: main49.id, status: "completed", model: "test-fixture",
+        duration: 20, language: "en", transcript: tx49Payload, createdAt: new Date(), updatedAt: new Date()
+      });
+
+      // Seed completed scenes for reference_pacing.mp4 (rapid cuts: 1.5s each -> confidence > 0.3)
+      await getDB().collection("scene_detections").insertOne({
+        _id: new ObjectId(), projectId: proj49Id, assetId: ref49.id, status: "completed", videoDuration: 6,
+        parameters: { threshold: 0.3 }, sceneCount: 4,
+        scenes: [
+          { id: "s0", index: 0, start: 0, end: 1.5, duration: 1.5 },
+          { id: "s1", index: 1, start: 1.5, end: 3.0, duration: 1.5 },
+          { id: "s2", index: 2, start: 3.0, end: 4.5, duration: 1.5 },
+          { id: "s3", index: 3, start: 4.5, end: 6.0, duration: 1.5 }
+        ],
+        createdAt: new Date(), updatedAt: new Date()
+      });
+
+      // 49.3 Create Prompt-First Draft with style reference + cutaways + no music + yellow highlight request
+      const draft49Res = await fetch(`${baseUrl}/api/projects/${proj49Id}/agent/drafts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt: "Make a 15-second vertical Short showing the faster export dashboard result, yellow word highlight above lower third, no music."
+        })
+      });
+      const draft49 = (await draft49Res.json()).data;
+      assert(draft49Res.status === 201 && Boolean(draft49?.id), "POST /agent/drafts creates isolated CreativeDraft");
+      assert(draft49.variants.length === 2, `Draft produces 2 distinct A/B openings (got ${draft49.variants.length})`);
+      assert(draft49.brief.outputFormat === "9:16" && draft49.brief.musicPolicy === "none", "Brief infers 9:16 format and honors explicit no music policy");
+      assert(Boolean(draft49.brief.captionTreatment.fallbackNote), "Missing word timings produce honest fallbackNote instead of fake word sync");
+      assert(draft49.brief.referenceAssetIds.includes(ref49.id), "Reference asset recorded in brief.referenceAssetIds");
+
+      const varA = draft49.variants[0];
+      assert(varA.generatedBy === "local-fallback", "Deterministic draft cleanly labeled generatedBy: 'local-fallback'");
+      const allDraftClipAssetIds = varA.timelinePreview.tracks.flatMap((t: { clips: Array<{ assetId: string }> }) => t.clips.map((c) => c.assetId));
+      assert(!allDraftClipAssetIds.includes(ref49.id), "Style reference asset NEVER enters draft timelinePreview clips");
+      assert(!allDraftClipAssetIds.includes(unrelCut49.id), "Unrelated photo-video excluded by calibrated cutaway ranker");
+      assert(allDraftClipAssetIds.includes(relCut49.id), "Relevant export_dashboard_demo cutaway inserted on B-roll track");
+
+      // Verify energetic vs calm outputs differ meaningfully on identical input
+      const calmDraft = composeCreativeDraft({
+        projectId: proj49Id,
+        baseTimeline: base49Tl,
+        prompt: "Create a calm clean tutorial",
+        assets: [
+          { ...main49, projectId: proj49Id, originalName: "talking_head.mp4", mimeType: "video/mp4", duration: 20, width: 1280, height: 720, frameRate: "30", videoCodec: "h264", audioCodec: "aac", format: "mp4" },
+          { ...relCut49, projectId: proj49Id, originalName: "export_dashboard_demo.mp4", mimeType: "video/mp4", duration: 4, width: 1280, height: 720, frameRate: "30", videoCodec: "h264", audioCodec: null, format: "mp4" }
+        ],
+        transcripts: new Map([[main49.id, tx49Payload as any]]),
+        scenes: new Map(),
+        silences: new Map()
+      });
+      assert(
+        calmDraft.brief.mood === "calm" &&
+        calmDraft.variants[0].operations.some((o) => o.type === "set_clip_effects" && typeof o.params.fadeIn === "number"),
+        "Calm prompt differs behaviorally from energetic/highlight draft"
+      );
+
+      // 49.4 Verify A/B switch + scoped lock + follow-up revision + cutaway swap leave persisted timeline at rev 1
+      const selBRes = await fetch(`${baseUrl}/api/projects/${proj49Id}/agent/drafts/${draft49.id}/select`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ variantId: "B" })
+      });
+      assert(selBRes.status === 200 && (await selBRes.json()).data.activeVariant === "B", "Switching to Opening B persists on draft");
+
+      const lockRes = await fetch(`${baseUrl}/api/projects/${proj49Id}/agent/drafts/${draft49.id}/locks`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lockedRanges: [{ id: "lock_0_7", timelineStart: 0, timelineEnd: 7, lockVideo: true, lockCaptions: true }] })
+      });
+      assert(lockRes.status === 200, "PATCH /locks persists locked [0..7s] range");
+
+      const reviseRes = await fetch(`${baseUrl}/api/projects/${proj49Id}/agent/drafts/${draft49.id}/revise`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instruction: "Keep the first 7 seconds, remove second cutaway and make the rest calmer" })
+      });
+      const reviseJson = await reviseRes.json();
+      assert(
+        reviseRes.status === 200 &&
+        reviseJson.data.affectedRange.start >= 7 &&
+        reviseJson.data.draft.variants.find((v: { id: string }) => v.id === "B").planHash !== draft49.variants[1].planHash,
+        "Scoped revision starts >= 7s (respecting lock) and recomputes planHash"
+      );
+
+      // Verify persisted timeline is STILL at rev 1 before approval
+      const tlBeforeApprove = (await (await fetch(`${baseUrl}/api/projects/${proj49Id}/timeline`)).json()).data;
+      assert(tlBeforeApprove.revision === 1, "Auditioning A/B & revising drafts never mutates persisted timeline (stays at rev 1)");
+
+      // 49.5 Test Stale Revision Conflict Rejection, then Single-Revision Atomic Approval
+      const revisedVarB = reviseJson.data.draft.variants.find((v: { id: string }) => v.id === "B");
+      const staleDraftApp = await fetch(`${baseUrl}/api/projects/${proj49Id}/agent/drafts/${draft49.id}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ variantId: "B", planHash: revisedVarB.planHash, expectedTimelineRevision: 99 })
+      });
+      assert(staleDraftApp.status === 409, "Approving draft with stale expectedTimelineRevision returns 409 Conflict");
+
+      const okDraftApp = await fetch(`${baseUrl}/api/projects/${proj49Id}/agent/drafts/${draft49.id}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ variantId: "B", planHash: revisedVarB.planHash, expectedTimelineRevision: 1 })
+      });
+      const okDraftJson = await okDraftApp.json();
+      assert(
+        okDraftApp.status === 200 && okDraftJson.data?.timeline?.revision === 2 && Boolean(okDraftJson.data?.receipt?.executionId),
+        `Approving selected draft commits single atomic timeline revision (status ${okDraftApp.status}: ${JSON.stringify(okDraftJson).slice(0, 180)})`
+      );
+
+      // Duplicate draft approval rejected
+      const dupDraftApp = await fetch(`${baseUrl}/api/projects/${proj49Id}/agent/drafts/${draft49.id}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ variantId: "B", planHash: revisedVarB.planHash, expectedTimelineRevision: 1 })
+      });
+      assert(dupDraftApp.status === 400 || dupDraftApp.status === 409, "Duplicate draft approval cannot apply twice");
+
+      // Cleanup Section 49 temp files & project
+      await fetch(`${baseUrl}/api/projects/${proj49Id}`, { method: "DELETE" });
+      try {
+        for (const p of [s49MainPath, s49RelCutPath, s49UnrelCutPath, s49RefPath]) {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        }
+      } catch {}
+
+      // =========================================================================
+      // 50. Milestone 1 — Native Motion Graphics Agent Approval & FFmpeg Pixel Verification
+      // =========================================================================
+      console.log("\n--- Testing Native Motion Graphics Callouts (Agent Approval -> FFmpeg Export -> Frame Pixels) ---");
+      const proj50Res = await fetch(`${baseUrl}/api/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Section 50 Motion Graphics Test" })
+      });
+      const proj50Id = (await proj50Res.json()).data.id as string;
+
+      const s50MainPath = path.join(tempDir, "agentcut_s50_main.mp4");
+      const s50BrollPath = path.join(tempDir, "agentcut_s50_broll.mp4");
+      const s50OutPath = path.join(tempDir, "agentcut_s50_export.mp4");
+      const s50PortraitOutPath = path.join(tempDir, "agentcut_s50_portrait_export.mp4");
+
+      await execFileAsync(ffmpegPath, [
+        "-nostdin", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=#1a2b4c:size=1280x720:rate=30:duration=12",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=12",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-y", s50MainPath
+      ]);
+      await execFileAsync(ffmpegPath, [
+        "-nostdin", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=#204e32:size=1280x720:rate=30:duration=4",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-y", s50BrollPath
+      ]);
+
+      const uploadAsset50 = async (filePath: string, name: string) => {
+        const buf = fs.readFileSync(filePath);
+        const pRes = await fetch(`${baseUrl}/api/projects/${proj50Id}/media/uploads/presign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fileName: name, contentType: "video/mp4", size: buf.length })
+        });
+        const pJson = await pRes.json();
+        await globalThis.fetch(pJson.data.presignedUrl, {
+          method: "PUT",
+          headers: pJson.data.headers,
+          body: buf
+        });
+        const cRes = await fetch(`${baseUrl}/api/projects/${proj50Id}/media/uploads/${pJson.data.uploadId}/complete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+        return (await cRes.json()).data.id as string;
+      };
+
+      const main50Id = await uploadAsset50(s50MainPath, "s50_main.mp4");
+      const broll50Id = await uploadAsset50(s50BrollPath, "s50_broll.mp4");
+      assert(Boolean(main50Id) && Boolean(broll50Id), "Uploaded Section 50 main and B-roll assets");
+
+      // Create initial rev 1 timeline with monochrome clip effect + B-roll + captions enabled
+      const init50Res = await fetch(`${baseUrl}/api/projects/${proj50Id}/timeline`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          settings: {
+            width: 1280,
+            height: 720,
+            frameRate: 30,
+            monochrome: true,
+            floatingCaptions: true
+          },
+          tracks: [
+            {
+              id: "v50_main", index: 0, name: "Video 1", type: "video", enabled: true,
+              clips: [{ id: "c50_main", trackId: "v50_main", assetId: main50Id, sourceStart: 0, sourceEnd: 12, timelineStart: 0, name: "Main" }]
+            },
+            {
+              id: "v50_broll", index: 1, name: "B-roll", type: "video", role: "broll", enabled: true,
+              clips: [{ id: "c50_broll", trackId: "v50_broll", assetId: broll50Id, sourceStart: 0, sourceEnd: 4, timelineStart: 3, name: "Broll" }]
+            },
+            { id: "a50_1", index: 2, name: "Audio 1", type: "audio", enabled: true, clips: [] }
+          ]
+        })
+      });
+      const init50Json = await init50Res.json();
+      assert(init50Res.status === 200 && init50Json.data?.revision === 1, "Initial Section 50 timeline saved at rev 1");
+
+      // Seed transcript for floating captions compositing test
+      const tx50Path = resolveAssetTranscriptPath(proj50Id, main50Id);
+      fs.mkdirSync(path.dirname(tx50Path), { recursive: true });
+      const tx50Payload = {
+        language: "en",
+        duration: 12,
+        segments: [
+          { id: 0, start: 0.5, end: 11.5, text: "Testing captions beneath native callout", confidence: 0.98 }
+        ]
+      };
+      fs.writeFileSync(tx50Path, JSON.stringify(tx50Payload));
+      await getDB().collection("transcriptions").insertOne({
+        _id: new ObjectId(),
+        projectId: proj50Id,
+        assetId: main50Id,
+        status: "completed",
+        model: "test-fixture",
+        duration: 12,
+        language: "en",
+        transcript: tx50Payload,
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+
+      // Stage awaiting_approval plan with add_motion_item at t=4.0..7.0
+      const req50Id = crypto.randomUUID();
+      const motionOps50 = [
+        {
+          id: "op-add-callout-50",
+          type: "add_motion_item" as const,
+          description: "Add key idea callout over B-roll",
+          timeRange: { timelineStart: 4.0 },
+          params: {
+            motionId: "mot_s50_callout",
+            preset: "key-idea-v1",
+            duration: 3.0,
+            text: "Three Verified Fixes",
+            position: { x: 0.5, y: 0.2 },
+            style: { textColor: "#f8fafc", accentColor: "#f5c451", backgroundColor: "#111613" },
+            animation: { enterMs: 240, exitMs: 180 }
+          }
+        }
+      ];
+      const planHash50 = computePlanHash({
+        planId: req50Id,
+        requestId: req50Id,
+        projectId: proj50Id,
+        targetTimelineRevision: 1,
+        operations: motionOps50
+      });
+      await getDB().collection("agent_requests").insertOne({
+        _id: new ObjectId(),
+        requestId: req50Id,
+        projectId: proj50Id,
+        prompt: "Add a callout headline saying Three Verified Fixes at 4s",
+        status: "awaiting_approval",
+        editingPlan: {
+          id: req50Id,
+          requestId: req50Id,
+          projectId: proj50Id,
+          summary: "Add key-idea callout",
+          targetTimelineRevision: 1,
+          operations: motionOps50,
+          warnings: [],
+          assumptions: [],
+          evidence: [],
+          status: "proposed",
+          planHash: planHash50,
+          createdAt: new Date().toISOString()
+        },
+        events: [],
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+
+      // Approve via real HTTP endpoint
+      const app50Res = await fetch(`${baseUrl}/api/projects/${proj50Id}/agent/requests/${req50Id}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ planHash: planHash50, expectedTimelineRevision: 1 })
+      });
+      const app50Json = await app50Res.json();
+      assert(
+        app50Res.status === 200 &&
+        app50Json.data?.timeline?.revision === 2 &&
+        app50Json.data?.timeline?.settings?.motionItems?.length === 1 &&
+        app50Json.data?.timeline?.settings?.motionItems?.[0]?.text === "Three Verified Fixes",
+        `Approved add_motion_item via API commits rev 2 with 1 callout (status=${app50Res.status})`
+      );
+
+      // Verify persisted GET timeline after reload contains motionItems
+      const reload50Json = await (await fetch(`${baseUrl}/api/projects/${proj50Id}/timeline`)).json();
+      assert(
+        reload50Json.data?.revision === 2 && reload50Json.data?.settings?.motionItems?.length === 1,
+        "Persisted timeline retains motionItems across reload"
+      );
+
+      // Queue real FFmpeg export via POST /render/jobs (includes monochrome + B-roll + captions + motion callout)
+      const render50Res = await fetch(`${baseUrl}/api/projects/${proj50Id}/render/jobs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preset: "ultrafast", crf: 23, includeCaptions: false })
+      });
+      const render50Json = await render50Res.json();
+      const job50Id = render50Json.data?.job?.id ?? render50Json.data?.id;
+      assert(render50Res.ok && Boolean(job50Id), `Queued Section 50 FFmpeg render job (${render50Res.status})`);
+
+      let job50Status: { status?: string; error?: string } | null = null;
+      const poll50Deadline = Date.now() + 30000;
+      while (Date.now() < poll50Deadline) {
+        await new Promise((r) => setTimeout(r, 350));
+        const pJson = await (await fetch(`${baseUrl}/api/projects/${proj50Id}/render/jobs/${job50Id}`)).json();
+        job50Status = pJson.data ?? null;
+        if (job50Status?.status === "completed" || job50Status?.status === "failed" || job50Status?.status === "canceled") {
+          break;
+        }
+      }
+      assert(
+        job50Status?.status === "completed",
+        `Section 50 FFmpeg export with motion callout completed (status=${job50Status?.status}, error=${job50Status?.error})`
+      );
+
+      if (job50Status?.status === "completed") {
+        const dl50 = await fetch(`${baseUrl}/api/projects/${proj50Id}/render/jobs/${job50Id}/download`);
+        fs.writeFileSync(s50OutPath, Buffer.from(await dl50.arrayBuffer()));
+        const probe50 = await inspectVideo(s50OutPath);
+        assert(
+          probe50.width === 1280 && probe50.height === 720 && Math.abs(probe50.duration - 12) <= 0.5,
+          `Exported 1280x720 MP4 verified via ffprobe (${probe50.width}x${probe50.height}, ${probe50.duration.toFixed(2)}s)`
+        );
+
+        // Verify cached PNG plate exists & no orphan temp txt files remain
+        const cacheFiles = fs.readdirSync(getMotionCacheDir());
+        assert(
+          cacheFiles.some((f) => f.startsWith("plate-") && f.endsWith(".png")) &&
+          !cacheFiles.some((f) => f.startsWith("txt-")),
+          "Deterministic motion PNG plate cached and temporary textfiles cleaned"
+        );
+
+        // Decode raw RGBA pixel at accent bar center inside computed MotionLayoutMetrics at t=1.5s, t=5.5s, t=8.5s
+        const motionItem50 = app50Json.data.timeline.settings.motionItems[0] as MotionItem;
+        const layout50 = computeMotionPlateLayout(motionItem50, { width: 1280, height: 720 });
+        const sampleX = layout50.baseLeftPx + Math.max(1, Math.floor(layout50.accentWidthPx / 2));
+        const sampleY = layout50.baseTopPx + Math.floor(layout50.plateHeightPx / 2);
+
+        const samplePixel = async (timeSec: number) => {
+          const { stdout } = await execFileAsync(
+            ffmpegPath,
+            [
+              "-nostdin", "-v", "error",
+              "-ss", timeSec.toFixed(2),
+              "-i", s50OutPath,
+              "-vframes", "1",
+              "-f", "rawvideo",
+              "-pix_fmt", "rgba",
+              "-"
+            ],
+            { encoding: "buffer", maxBuffer: 1280 * 720 * 4 + 4096 } as unknown as { encoding: "buffer"; maxBuffer: number }
+          );
+          const buf = stdout as unknown as Buffer;
+          const off = (sampleY * 1280 + sampleX) * 4;
+          return { r: buf[off], g: buf[off + 1], b: buf[off + 2] };
+        };
+
+        const pxBefore = await samplePixel(1.5);
+        const pxDuring = await samplePixel(5.5);
+        const pxAfter = await samplePixel(8.5);
+        // Video background is monochrome (~gray r≈g≈b), while gold accent (#f5c451) has R>190, G>150, B<120
+        const beforeIsGray = Math.abs(pxBefore.r - pxBefore.b) < 20 && pxBefore.r < 120;
+        const duringIsGold = pxDuring.r > 190 && pxDuring.g > 150 && pxDuring.b < 120;
+        const afterIsGray = Math.abs(pxAfter.r - pxAfter.b) < 20 && pxAfter.r < 120;
+        assert(beforeIsGray, `Callout absent before start at 1.5s (${pxBefore.r},${pxBefore.g},${pxBefore.b})`);
+        assert(duringIsGold, `Callout gold accent visible & non-monochrome at 5.5s (${pxDuring.r},${pxDuring.g},${pxDuring.b})`);
+        assert(afterIsGray, `Callout vanished cleanly after exit at 8.5s (${pxAfter.r},${pxAfter.g},${pxAfter.b})`);
+
+        // Portrait 1080x1920 export check (layout safely clamps inside portrait box & encodes cleanly)
+        const portTlRes = await fetch(`${baseUrl}/api/projects/${proj50Id}/timeline`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            tracks: reload50Json.data.tracks,
+            settings: { ...reload50Json.data.settings, width: 1080, height: 1920 }
+          })
+        });
+        assert(portTlRes.status === 200, "Updated Section 50 timeline to 1080x1920 portrait canvas");
+        const portRenderRes = await fetch(`${baseUrl}/api/projects/${proj50Id}/render/jobs`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preset: "ultrafast", crf: 24, includeCaptions: false })
+        });
+        const portRenderJson = await portRenderRes.json();
+        const portJobId = portRenderJson.data?.job?.id ?? portRenderJson.data?.id;
+        let portStatus: { status?: string; error?: string } | null = null;
+        const portDeadline = Date.now() + 25000;
+        while (Date.now() < portDeadline && portJobId) {
+          await new Promise((r) => setTimeout(r, 350));
+          const pJson = await (await fetch(`${baseUrl}/api/projects/${proj50Id}/render/jobs/${portJobId}`)).json();
+          portStatus = pJson.data ?? null;
+          if (portStatus?.status === "completed" || portStatus?.status === "failed") break;
+        }
+        assert(portStatus?.status === "completed", `1080x1920 portrait motion export succeeded (${portStatus?.status})`);
+        if (portStatus?.status === "completed") {
+          const dlPort = await fetch(`${baseUrl}/api/projects/${proj50Id}/render/jobs/${portJobId}/download`);
+          fs.writeFileSync(s50PortraitOutPath, Buffer.from(await dlPort.arrayBuffer()));
+          const probePort = await inspectVideo(s50PortraitOutPath);
+          assert(probePort.width === 1080 && probePort.height === 1920, `Portrait MP4 dimensions verified (${probePort.width}x${probePort.height})`);
+        }
+      }
+
+      // Cleanup Section 50 temp files & project
+      await fetch(`${baseUrl}/api/projects/${proj50Id}`, { method: "DELETE" });
+      try {
+        for (const p of [s50MainPath, s50BrollPath, s50OutPath, s50PortraitOutPath]) {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        }
+      } catch {}
+
+      // =========================================================================
+      // 51. Milestone 2 — Local Librosa Beat Detection, Caching & Synced B-roll Suggestions
+      // =========================================================================
+      console.log("\n--- Testing Local librosa Beat Detection, Caching, Honest Rejection & Synced Suggestions ---");
+      const proj51Res = await fetch(`${baseUrl}/api/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Section 51 Beat Sync Test" })
+      });
+      const proj51Id = (await proj51Res.json()).data.id as string;
+
+      const s51VidPath = path.join(tempDir, "agentcut_s51_vid.mp4");
+      const s51BrollPath = path.join(tempDir, "agentcut_s51_broll.mp4");
+      const s51BeatWav = path.join(tempDir, "agentcut_s51_120bpm.wav");
+      const s51SilentWav = path.join(tempDir, "agentcut_s51_silent.wav");
+
+      await execFileAsync(ffmpegPath, [
+        "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=#1e293b:size=640x360:rate=30:duration=8",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s51VidPath
+      ]);
+      await execFileAsync(ffmpegPath, [
+        "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=#f97316:size=640x360:rate=30:duration=2",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s51BrollPath
+      ]);
+
+      // Write deterministic 120 BPM sharp transient WAV & silent WAV in Node
+      const writeMonoWav = (outPath: string, sampleFn: (i: number, sr: number) => number, secs: number) => {
+        const sr = 22050;
+        const numSamples = secs * sr;
+        const buf = Buffer.alloc(44 + numSamples * 2);
+        buf.write("RIFF", 0);
+        buf.writeUInt32LE(36 + numSamples * 2, 4);
+        buf.write("WAVEfmt ", 8);
+        buf.writeUInt32LE(16, 16);
+        buf.writeUInt16LE(1, 20);
+        buf.writeUInt16LE(1, 22);
+        buf.writeUInt32LE(sr, 24);
+        buf.writeUInt32LE(sr * 2, 28);
+        buf.writeUInt16LE(2, 32);
+        buf.writeUInt16LE(16, 34);
+        buf.write("data", 36);
+        buf.writeUInt32LE(numSamples * 2, 40);
+        for (let i = 0; i < numSamples; i++) {
+          const val = Math.max(-1, Math.min(1, sampleFn(i, sr)));
+          buf.writeInt16LE(Math.round(val * 32767), 44 + i * 2);
+        }
+        fs.writeFileSync(outPath, buf);
+      };
+
+      writeMonoWav(s51BeatWav, (i, sr) => {
+        const pos = (i % (sr / 2)) / sr;
+        if (pos < 0.035) {
+          const env = 1 - pos / 0.035;
+          return 0.85 * env * Math.sin((2 * Math.PI * 110 * i) / sr);
+        }
+        return 0.004 * Math.sin((2 * Math.PI * 60 * i) / sr);
+      }, 8);
+      writeMonoWav(s51SilentWav, () => 0, 4);
+
+      const uploadAsset51 = async (filePath: string, name: string, contentType: string) => {
+        const buf = fs.readFileSync(filePath);
+        const pRes = await fetch(`${baseUrl}/api/projects/${proj51Id}/media/uploads/presign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fileName: name, contentType, size: buf.length })
+        });
+        const pJson = await pRes.json();
+        await globalThis.fetch(pJson.data.presignedUrl, {
+          method: "PUT",
+          headers: pJson.data.headers,
+          body: buf
+        });
+        const cRes = await fetch(`${baseUrl}/api/projects/${proj51Id}/media/uploads/${pJson.data.uploadId}/complete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+        return (await cRes.json()).data.id as string;
+      };
+
+      const vid51Id = await uploadAsset51(s51VidPath, "s51_vid.mp4", "video/mp4");
+      const broll51Id = await uploadAsset51(s51BrollPath, "s51_broll.mp4", "video/mp4");
+      const beatAudio51Id = await uploadAsset51(s51BeatWav, "s51_music.wav", "audio/wav");
+      const silentAudio51Id = await uploadAsset51(s51SilentWav, "s51_silent.wav", "audio/wav");
+      assert(Boolean(vid51Id && broll51Id && beatAudio51Id && silentAudio51Id), "Uploaded Section 51 assets");
+
+      // Run real librosa beat detection via API on 120 BPM WAV
+      const beatRes1 = await fetch(`${baseUrl}/api/projects/${proj51Id}/media/${beatAudio51Id}/beats`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      const beatJson1 = await beatRes1.json();
+      assert(
+        beatRes1.status === 200 &&
+        beatJson1.data?.status === "completed" &&
+        beatJson1.data?.analysisVersion === "librosa-beats-v1" &&
+        beatJson1.data?.reliable === true &&
+        (beatJson1.data?.beats?.length ?? 0) >= 6,
+        `Real librosa detects reliable beats (bpm=${beatJson1.data?.tempoBpm}, count=${beatJson1.data?.beats?.length})`
+      );
+
+      // Run real librosa on silent WAV -> must return reliable: false, beats: []
+      const silentBeatRes = await fetch(`${baseUrl}/api/projects/${proj51Id}/media/${silentAudio51Id}/beats`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      const silentBeatJson = await silentBeatRes.json();
+      assert(
+        silentBeatRes.status === 200 &&
+        silentBeatJson.data?.reliable === false &&
+        silentBeatJson.data?.beats?.length === 0,
+        "Silent track returns reliable=false with zero fabricated beats"
+      );
+
+      // Verify searchBeatsTool returns cached beat analysis
+      const toolBeatsOut = await searchBeatsTool.execute(
+        { assetId: beatAudio51Id },
+        {
+          requestId: "req_beats_tool",
+          projectId: proj51Id,
+          prompt: "Inspect beats",
+          currentIteration: 0,
+          toolCallCount: 0,
+          limits: { maxIterations: 3, maxToolCalls: 10, timeoutMs: 10000 },
+          signal: new AbortController().signal,
+          startedAt: Date.now(),
+          events: [],
+          checkCancellation() {},
+          recordEvent(type, message) {
+            return { id: "e1", timestamp: new Date().toISOString(), type, message };
+          }
+        }
+      );
+      assert(
+        toolBeatsOut.status === "completed" && toolBeatsOut.reliable === true && toolBeatsOut.beats.length >= 6,
+        "searchBeatsTool returns cached librosa beats"
+      );
+
+      // Save timeline with music + locked first 1.2s + slightly off-beat B-roll at 3.16s (beat is near 3.02s!)
+      const offBeatTarget = Math.round(((beatJson1.data.beats[4] as number) + 0.14) * 1000) / 1000;
+      const tl51Res = await fetch(`${baseUrl}/api/projects/${proj51Id}/timeline`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          settings: { width: 640, height: 360, frameRate: 30 },
+          tracks: [
+            {
+              id: "v51_1", index: 0, name: "Video 1", type: "video", enabled: true,
+              clips: [{ id: "c51_main", trackId: "v51_1", assetId: vid51Id, sourceStart: 0, sourceEnd: 8, timelineStart: 0 }]
+            },
+            {
+              id: "v51_b", index: 1, name: "B-roll", type: "video", role: "broll", enabled: true,
+              clips: [
+                { id: "c51_b_locked", trackId: "v51_b", assetId: broll51Id, sourceStart: 0, sourceEnd: 1.0, timelineStart: 0.45 },
+                { id: "c51_b_free", trackId: "v51_b", assetId: broll51Id, sourceStart: 0, sourceEnd: 1.5, timelineStart: offBeatTarget }
+              ]
+            },
+            {
+              id: "m51_1", index: 2, name: "Music", type: "audio", role: "music", enabled: true,
+              clips: [{ id: "c51_mus", trackId: "m51_1", assetId: beatAudio51Id, sourceStart: 0, sourceEnd: 8, timelineStart: 0 }]
+            }
+          ]
+        })
+      });
+      assert(tl51Res.status === 200, "Saved Section 51 timeline with off-beat B-roll and music");
+
+      // Request synced B-roll suggestions with [0..1.8s] locked
+      const sug51Res = await fetch(`${baseUrl}/api/projects/${proj51Id}/agent/beat-suggestions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          assetId: beatAudio51Id,
+          lockedRanges: [{ id: "lk_intro", start: 0, end: 1.8, reason: "Locked intro" }]
+        })
+      });
+      const sug51Json = await sug51Res.json();
+      const sgs = sug51Json.data?.suggestions ?? [];
+      assert(
+        sug51Res.status === 200 &&
+        sgs.length === 1 &&
+        sgs[0].clipId === "c51_b_free" &&
+        Math.abs(sgs[0].afterSec - (beatJson1.data.beats[4] as number)) <= 0.05,
+        `beat-suggestions aligns free B-roll onto beat and skips locked intro (got ${sgs.length}: ${JSON.stringify(sgs[0]?.reason)})`
+      );
+
+      // Cleanup Section 51 temp files & project
+      await fetch(`${baseUrl}/api/projects/${proj51Id}`, { method: "DELETE" });
+      try {
+        for (const p of [s51VidPath, s51BrollPath, s51BeatWav, s51SilentWav]) {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        }
+      } catch {}
+
+      // =========================================================================
+      // 52. Milestone 3 — Phrase Caption Segmentation, Scene-Aware B-roll & Durable First-Cut Orchestration
+      // =========================================================================
+      console.log("\n--- Testing Readable Caption Phrases & Durable First-Cut Orchestration ---");
+      // 52.1 Caption phrase segmentation preserves proper nouns/numbers & avoids bloated blocks
+      const s52Clips = [
+        {
+          clipId: "c52_1",
+          assetId: "a52_main",
+          trackId: "v52",
+          trackType: "video" as const,
+          sourceStart: 0,
+          sourceEnd: 8,
+          timelineStart: 0,
+          timelineEnd: 8,
+          duration: 8
+        }
+      ];
+      const s52TxMap = new Map([
+        [
+          "a52_main",
+          {
+            assetId: "a52_main",
+            language: "en",
+            duration: 8,
+            text: "Yukti cut deployment latency by 42%. Then we shipped three automated Shorts.",
+            segments: [
+              {
+                id: 0,
+                start: 0.4,
+                end: 7.4,
+                text: "Yukti cut deployment latency by 42%. Then we shipped three automated Shorts.",
+                words: [
+                  { word: "Yukti", start: 0.4, end: 0.7 },
+                  { word: "cut", start: 0.72, end: 0.9 },
+                  { word: "deployment", start: 0.92, end: 1.4 },
+                  { word: "latency", start: 1.42, end: 1.8 },
+                  { word: "by", start: 1.82, end: 1.95 },
+                  { word: "42%.", start: 1.96, end: 2.5 },
+                  { word: "Then", start: 3.1, end: 3.4 },
+                  { word: "we", start: 3.42, end: 3.6 },
+                  { word: "shipped", start: 3.62, end: 4.0 },
+                  { word: "three", start: 4.02, end: 4.35 },
+                  { word: "automated", start: 4.38, end: 4.9 },
+                  { word: "Shorts.", start: 4.92, end: 5.5 }
+                ]
+              }
+            ],
+            createdAt: new Date().toISOString()
+          }
+        ]
+      ]);
+      const srt52 = buildCaptionSrt(s52Clips, s52TxMap);
+      const ass52 = buildFloatingCaptions(s52Clips, s52TxMap, 720, 1280);
+      assert(
+        srt52.includes("Yukti") && srt52.includes("42%") && srt52.includes("2\n"),
+        "buildCaptionSrt emits multiple balanced phrase cues preserving proper nouns & metrics"
+      );
+      assert(
+        ass52.includes("Yukti") && ass52.includes("\\N") && ass52.includes("Dialogue:"),
+        "buildFloatingCaptions preserves explicit \\N line breaks inside ASS events"
+      );
+
+      // 52.2 Durable First-Cut Orchestration API + reload recovery
+      const proj52Res = await fetch(`${baseUrl}/api/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Section 52 First-Cut Orchestration" })
+      });
+      const proj52Id = (await proj52Res.json()).data.id as string;
+
+      const s52VidPath = path.join(tempDir, "agentcut_s52_vid.mp4");
+      const s52CutPath = path.join(tempDir, "agentcut_s52_dashboard_cutaway.mp4");
+      await execFileAsync(ffmpegPath, [
+        "-nostdin", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=#0f172a:size=1280x720:rate=30:duration=14",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s52VidPath
+      ]);
+      await execFileAsync(ffmpegPath, [
+        "-nostdin", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=#0284c7:size=1280x720:rate=30:duration=5",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s52CutPath
+      ]);
+
+      const uploadAsset52 = async (filePath: string, name: string) => {
+        const buf = fs.readFileSync(filePath);
+        const pRes = await fetch(`${baseUrl}/api/projects/${proj52Id}/media/uploads/presign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fileName: name, contentType: "video/mp4", size: buf.length })
+        });
+        const pJson = await pRes.json();
+        await globalThis.fetch(pJson.data.presignedUrl, { method: "PUT", headers: pJson.data.headers, body: buf });
+        const cRes = await fetch(`${baseUrl}/api/projects/${proj52Id}/media/uploads/${pJson.data.uploadId}/complete`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({})
+        });
+        return (await cRes.json()).data.id as string;
+      };
+
+      const main52Id = await uploadAsset52(s52VidPath, "pitch_intro.mp4");
+      const cut52Id = await uploadAsset52(s52CutPath, "dashboard_metrics.mp4");
+      await fetch(`${baseUrl}/api/projects/${proj52Id}/media/${cut52Id}/role`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role: "cutaway" })
+      });
+
+      await fetch(`${baseUrl}/api/projects/${proj52Id}/timeline`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          settings: { width: 1280, height: 720, frameRate: 30 },
+          tracks: [
+            {
+              id: "v52_1", index: 0, name: "Video 1", type: "video", enabled: true,
+              clips: [{ id: "c52_base", trackId: "v52_1", assetId: main52Id, sourceStart: 0, sourceEnd: 14, timelineStart: 0 }]
+            },
+            { id: "a52_1", index: 1, name: "Audio 1", type: "audio", enabled: true, clips: [] }
+          ]
+        })
+      });
+
+      // Seed completed transcript & scene boundaries (avoiding t=0 black edge) on assets
+      await getDB().collection("transcriptions").insertOne({
+        _id: new ObjectId(),
+        projectId: proj52Id,
+        assetId: main52Id,
+        status: "completed",
+        model: "test-fixture",
+        duration: 14,
+        language: "en",
+        transcript: {
+          language: "en",
+          duration: 14,
+          text: "Introducing our metrics dashboard cutting export latency by half!",
+          segments: [
+            { id: 0, start: 0.4, end: 6.5, text: "Introducing our metrics dashboard!", words: [] },
+            { id: 1, start: 7.0, end: 13.0, text: "Here is the key reveal cutting latency by half!", words: [] }
+          ]
+        },
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+      await getDB().collection("scene_detections").insertOne({
+        _id: new ObjectId(),
+        projectId: proj52Id,
+        assetId: cut52Id,
+        status: "completed",
+        parameters: { threshold: 0.3, minSceneDuration: 0.5, maxScenes: 25 },
+        totalDuration: 5,
+        sceneCount: 2,
+        scenes: [
+          { id: "sc52_0", sceneIndex: 0, start: 0.0, end: 1.5, duration: 1.5, midTimestamp: 0.75 },
+          { id: "sc52_1", sceneIndex: 1, start: 1.5, end: 5.0, duration: 3.5, midTimestamp: 3.25 }
+        ],
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+
+      const fcStartRes = await fetch(`${baseUrl}/api/projects/${proj52Id}/agent/first-cut`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt: "Create a vertical Short with a professional intro callout headline and show the dashboard cutaway",
+          waitForAnalysisMs: 2500
+        })
+      });
+      const fcStartJson = await fcStartRes.json();
+      const fcJobId = fcStartJson.data?.id as string;
+      assert(fcStartRes.status === 202 && Boolean(fcJobId), `POST /agent/first-cut queues durable job (${fcStartRes.status})`);
+
+      let fcJob: { stage?: string; draftId?: string; progress?: number; error?: string } | null = null;
+      const fcDeadline = Date.now() + 15000;
+      while (Date.now() < fcDeadline && fcJobId) {
+        await new Promise((r) => setTimeout(r, 250));
+        const pJson = await (await fetch(`${baseUrl}/api/projects/${proj52Id}/agent/first-cut/${fcJobId}`)).json();
+        fcJob = pJson.data ?? null;
+        if (fcJob?.stage === "ready_for_review" || fcJob?.stage === "failed" || fcJob?.stage === "canceled") {
+          break;
+        }
+      }
+      assert(
+        fcJob?.stage === "ready_for_review" && Boolean(fcJob?.draftId),
+        `First-cut orchestration reaches ready_for_review with draftId (stage=${fcJob?.stage}, err=${fcJob?.error})`
+      );
+
+      // Verify /first-cut/latest recovers state after reload and draft contains grounded callout + non-black scene cutaway + rev unchanged
+      const latestFc = await (await fetch(`${baseUrl}/api/projects/${proj52Id}/agent/first-cut/latest`)).json();
+      assert(latestFc.data?.id === fcJobId && latestFc.data?.stage === "ready_for_review", "GET /agent/first-cut/latest recovers orchestration state");
+
+      const latestDraft52 = await (await fetch(`${baseUrl}/api/projects/${proj52Id}/agent/drafts/latest`)).json();
+      const ops52 = latestDraft52.data?.variants?.[0]?.operations ?? [];
+      assert(
+        ops52.some((o: { type: string }) => o.type === "add_motion_item") &&
+        ops52.some((o: { type: string; timeRange?: { sourceStart?: number } }) => o.type === "add_broll_overlay" && (o.timeRange?.sourceStart ?? 0) >= 1.5),
+        `First-cut draft includes grounded key-idea callout AND scene-aware cutaway window >=1.5s (ops=${ops52.map((o: { type: string }) => o.type).join(",")})`
+      );
+
+      const tl52Check = await (await fetch(`${baseUrl}/api/projects/${proj52Id}/timeline`)).json();
+      assert(tl52Check.data?.revision === 1, "First-cut orchestration leaves persisted timeline untouched at rev 1 prior to approval");
+
+      await fetch(`${baseUrl}/api/projects/${proj52Id}`, { method: "DELETE" });
+      try {
+        for (const p of [s52VidPath, s52CutPath]) {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        }
+      } catch {}
+
+
+
+      // =========================================================================
+      // Section 53: Milestone A — P0 Reliability, Signed Beat Proposals & Safety Guards
+      // =========================================================================
+      console.log("\n[Section 53] Milestone A P0 Reliability & Safety Guards");
+      const proj53Res = await fetch(`${baseUrl}/api/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Section 53 Milestone A P0 Verification" })
+      });
+      const proj53Id = (await proj53Res.json()).data.id as string;
+
+      const s53VidPath = path.join(tempDir, "agentcut_s53_vid.mp4");
+      const s53CutPath = path.join(tempDir, "agentcut_s53_cut.mp4");
+      const s53MusPath = path.join(tempDir, "agentcut_s53_mus.wav");
+      await execFileAsync(ffmpegPath, [
+        "-nostdin", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=#1e293b:size=1280x720:rate=30:duration=12",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s53VidPath
+      ]);
+      await execFileAsync(ffmpegPath, [
+        "-nostdin", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=#0ea5e9:size=1280x720:rate=30:duration=4",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s53CutPath
+      ]);
+      await execFileAsync(ffmpegPath, [
+        "-nostdin", "-v", "error",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+        "-c:a", "pcm_s16le", "-y", s53MusPath
+      ]);
+
+      const uploadAsset53 = async (filePath: string, name: string, ct: string) => {
+        const buf = fs.readFileSync(filePath);
+        const pRes = await fetch(`${baseUrl}/api/projects/${proj53Id}/media/uploads/presign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fileName: name, contentType: ct, size: buf.length })
+        });
+        const pJson = await pRes.json();
+        await globalThis.fetch(pJson.data.presignedUrl, { method: "PUT", headers: pJson.data.headers, body: buf });
+        const cRes = await fetch(`${baseUrl}/api/projects/${proj53Id}/media/uploads/${pJson.data.uploadId}/complete`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({})
+        });
+        return (await cRes.json()).data.id as string;
+      };
+
+      const main53Id = await uploadAsset53(s53VidPath, "main53.mp4", "video/mp4");
+      const cut53Id = await uploadAsset53(s53CutPath, "cut53.mp4", "video/mp4");
+      const mus53Id = await uploadAsset53(s53MusPath, "mus53.wav", "audio/wav");
+
+      await fetch(`${baseUrl}/api/projects/${proj53Id}/timeline`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          settings: {
+            width: 1280,
+            height: 720,
+            frameRate: 30,
+            protectedRanges: [
+              { id: "lock_0_3", timelineStart: 0, timelineEnd: 3.2, reason: "Locked intro", lockVideo: true, lockAudio: true, lockCaptions: true, lockEffects: true }
+            ],
+            motionItems: [
+              {
+                id: "mot_s53_target",
+                kind: "callout",
+                preset: "key-idea-v1",
+                start: 5.0,
+                duration: 2.0,
+                text: "Target Graphic",
+                position: { x: 0.5, y: 0.2 },
+                style: { textColor: "#f8fafc", accentColor: "#f5c451", backgroundColor: "#111613" },
+                animation: { enterMs: 220, exitMs: 180 }
+              }
+            ]
+          },
+          tracks: [
+            {
+              id: "v53_1", index: 0, name: "Video 1", type: "video", enabled: true,
+              clips: [{ id: "c53_main", trackId: "v53_1", assetId: main53Id, sourceStart: 0, sourceEnd: 12, timelineStart: 0 }]
+            },
+            {
+              id: "v53_broll", index: 1, name: "B-Roll", type: "video", role: "broll", enabled: true,
+              clips: [
+                { id: "c53_cut_locked", trackId: "v53_broll", assetId: cut53Id, sourceStart: 0, sourceEnd: 1.5, timelineStart: 2.9 },
+                { id: "c53_cut_free", trackId: "v53_broll", assetId: cut53Id, sourceStart: 0, sourceEnd: 2.0, timelineStart: 6.12 }
+              ]
+            },
+            {
+              id: "a53_mus", index: 2, name: "Music", type: "audio", role: "music", enabled: true,
+              clips: [{ id: "c53_mus", trackId: "a53_mus", assetId: mus53Id, sourceStart: 0, sourceEnd: 12, timelineStart: 0 }]
+            }
+          ]
+        })
+      });
+
+      // 53.1 Idempotent clientRequestId dedup + opt-in beat default + honest stepStatuses
+      const fcReqKey = "idem-s53-" + Date.now();
+      const fcResA = await fetch(`${baseUrl}/api/projects/${proj53Id}/agent/first-cut`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Make a crisp product demo", clientRequestId: fcReqKey, waitForAnalysisMs: 500 })
+      });
+      const fcResB = await fetch(`${baseUrl}/api/projects/${proj53Id}/agent/first-cut`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Make a crisp product demo", clientRequestId: fcReqKey, waitForAnalysisMs: 500 })
+      });
+      const fcA = (await fcResA.json()).data;
+      const fcB = (await fcResB.json()).data;
+      assert(fcA?.id && fcA.id === fcB?.id, `Double-click with identical clientRequestId returns single idempotent job (${fcA?.id} === ${fcB?.id})`);
+      assert(fcA?.preferences?.syncBeatsWithMusic === false, "First-cut beat analysis defaults strictly to opt-in false");
+
+      // Cancel barrier guarantees canceled job never flips to ready_for_review
+      await fetch(`${baseUrl}/api/projects/${proj53Id}/agent/first-cut/${fcA.id}/cancel`, { method: "POST" });
+      await new Promise((r) => setTimeout(r, 900));
+      const fcAfterCancel = (await (await fetch(`${baseUrl}/api/projects/${proj53Id}/agent/first-cut/${fcA.id}`)).json()).data;
+      assert(fcAfterCancel?.stage === "canceled", `Canceled first-cut job stays canceled (stage=${fcAfterCancel?.stage})`);
+
+      // 53.2 Honest stepStatuses when B-roll & beat sync disabled
+      const fcHonorRes = await fetch(`${baseUrl}/api/projects/${proj53Id}/agent/first-cut`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt: "Simple edit",
+          clientRequestId: "honor-" + Date.now(),
+          waitForAnalysisMs: 500,
+          preferences: { suggestBroll: false, createMotionGraphics: false, syncBeatsWithMusic: false }
+        })
+      });
+      const fcHonorId = (await fcHonorRes.json()).data?.id as string;
+      let fcHonor: { stage?: string; stepStatuses?: Array<{ key: string; status: string }> } | null = null;
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        fcHonor = (await (await fetch(`${baseUrl}/api/projects/${proj53Id}/agent/first-cut/${fcHonorId}`)).json()).data;
+        if (fcHonor?.stage === "ready_for_review" || fcHonor?.stage === "failed") break;
+      }
+      const brollStep = fcHonor?.stepStatuses?.find((s) => s.key === "cutaways");
+      const beatStep = fcHonor?.stepStatuses?.find((s) => s.key === "beats");
+      assert(
+        brollStep?.status === "skipped" && beatStep?.status === "skipped",
+        `Opted-out stages honestly report 'skipped' (cutaways=${brollStep?.status}, beats=${beatStep?.status})`
+      );
+
+      // 53.3 Crash reconciliation on stale first_cut_job with exhausted attempts
+      const crashedJobId = "fc_crash_" + Date.now();
+      await getDB().collection("first_cut_jobs").insertOne({
+        _id: new ObjectId(),
+        id: crashedJobId,
+        projectId: proj53Id,
+        prompt: "Interrupted job",
+        preferences: { analyzeSpeech: true, detectScenes: true, suggestBroll: true, createMotionGraphics: true, syncBeatsWithMusic: false },
+        baseTimelineRevision: 1,
+        sourceAssetVersions: {},
+        attempts: 3,
+        stage: "planning_story",
+        progress: 45,
+        detail: "In progress before crash",
+        stepStatuses: [],
+        warnings: [],
+        heartbeatAt: new Date(Date.now() - 60_000),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      });
+      await reconcileDanglingFirstCutJobs();
+      const crashedDoc = await getDB().collection("first_cut_jobs").findOne({ id: crashedJobId });
+      assert(crashedDoc?.stage === "failed", `reconcileDanglingFirstCutJobs marks exhausted stale worker failed (stage=${crashedDoc?.stage})`);
+
+      // 53.4 Signed BeatProposalBatch CAS & protected-range safety
+      await getDB().collection("beat_maps").insertOne({
+        _id: new ObjectId(),
+        id: "bm_s53_" + Date.now(),
+        projectId: proj53Id,
+        assetId: mus53Id,
+        analysisVersion: "librosa-beats-v1",
+        status: "completed",
+        reliable: true,
+        tempoBpm: 120,
+        confidence: 0.95,
+        duration: 12,
+        beats: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        sourceFingerprint: "fp53",
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+      const beatSugRes = await fetch(`${baseUrl}/api/projects/${proj53Id}/agent/beat-suggestions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ assetId: mus53Id, syncMode: "gentle" })
+      });
+      const beatBatch = (await beatSugRes.json()).data;
+      assert(
+        Boolean(beatBatch?.proposalId) &&
+        Boolean(beatBatch?.proposalHash) &&
+        !beatBatch.suggestions.some((s: { clipId: string }) => s.clipId === "c53_cut_locked") &&
+        beatBatch.suggestions.some((s: { clipId: string }) => s.clipId === "c53_cut_free" && Math.abs(s.afterSec - 6.0) < 0.01),
+        `Signed BeatProposal skips locked clip (0-3.2s overlap) and suggests snapping c53_cut_free 6.12s -> 6.0s`
+      );
+
+      // Tampered hash & stale revision rejection
+      const tamperedBeatApprove = await fetch(`${baseUrl}/api/projects/${proj53Id}/agent/beat-proposals/${beatBatch.proposalId}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ proposalHash: "bad_hash", expectedTimelineRevision: beatBatch.baseTimelineRevision })
+      });
+      assert(!tamperedBeatApprove.ok, "Tampered beat proposal hash rejected cleanly");
+
+      const staleBeatApprove = await fetch(`${baseUrl}/api/projects/${proj53Id}/agent/beat-proposals/${beatBatch.proposalId}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ proposalHash: beatBatch.proposalHash, expectedTimelineRevision: 999 })
+      });
+      assert(staleBeatApprove.status === 409, `Stale beat proposal revision returns 409 (got ${staleBeatApprove.status})`);
+
+      const validBeatApprove = await fetch(`${baseUrl}/api/projects/${proj53Id}/agent/beat-proposals/${beatBatch.proposalId}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          proposalHash: beatBatch.proposalHash,
+          expectedTimelineRevision: beatBatch.baseTimelineRevision,
+          selectedClipIds: ["c53_cut_free"]
+        })
+      });
+      const validBeatJson = await validBeatApprove.json();
+      assert(
+        validBeatApprove.ok && validBeatJson.data?.timeline?.revision === beatBatch.baseTimelineRevision + 1,
+        `Signed selective beat approval increments timeline revision atomically via CAS (rev=${validBeatJson.data?.timeline?.revision})`
+      );
+
+      // 53.5 High-impact autoApproved block + protectedRanges rejection + selectedMotionId targeting
+      const prevProvider53 = isGeminiConfigured() ? getActivePlanProvider() : null;
+      let capturedPrompt53 = "";
+      try {
+        setCustomPlanProvider({
+          async generateStep(ctx) {
+            const built = buildGeminiPrompt(ctx, getToolRegistry());
+            capturedPrompt53 = built.userContent;
+            return {
+              type: "ask_approval",
+              plan: {
+                previewSummary: "Add motion item at protected vs unprotected slot",
+                editingPlan: {
+                  id: "plan_s53_" + Date.now(),
+                  requestId: ctx.requestId,
+                  projectId: ctx.projectId,
+                  summary: "Add motion item at protected vs unprotected slot",
+                  warnings: [],
+                  assumptions: [],
+                  operations: [
+                    {
+                      id: "op_s53_protect",
+                      type: "add_motion_item",
+                      description: "Insert callout inside locked opening",
+                      timeRange: { timelineStart: 1.0 },
+                      params: { text: "Forbidden", duration: 1.5 }
+                    }
+                  ],
+                  status: "proposed",
+                  createdAt: new Date().toISOString()
+                }
+              }
+            };
+          }
+        });
+
+        const req53A = await createAgentRequest(proj53Id, {
+          prompt: "Make this graphic blue",
+          selection: { playhead: 5.2, revision: 2, selectedMotionId: "mot_s53_target", visibleSourceIds: [main53Id] }
+        });
+        await executeAgentRequest(proj53Id, req53A.id);
+        const execReq53A = await getAgentRequestById(proj53Id, req53A.id);
+        assert(
+          capturedPrompt53.includes("mot_s53_target") && capturedPrompt53.includes("Target Graphic") && capturedPrompt53.includes("protectedRanges"),
+          "Agent prompt receives exact selectedMotionItem details and protectedRanges context"
+        );
+
+        const plan53A = execReq53A?.approvalPlan?.editingPlan;
+        let autoBlocked = false;
+        try {
+          await approveAgentRequest(proj53Id, req53A.id, {
+            planHash: plan53A!.planHash!,
+            expectedTimelineRevision: 2,
+            autoApproved: true
+          });
+        } catch (err) {
+          autoBlocked = (err as { code?: string }).code === "PLAN_APPROVAL_REQUIRED" || /explicit/i.test((err as Error).message);
+        }
+        assert(autoBlocked, "Server blocks autoApproved execution of high-impact add_motion_item plan");
+
+        let lockBlocked = false;
+        try {
+          await approveAgentRequest(proj53Id, req53A.id, {
+            planHash: plan53A!.planHash!,
+            expectedTimelineRevision: 2,
+            autoApproved: false
+          });
+        } catch (err) {
+          lockBlocked = /locked|protected/i.test((err as Error).message);
+        }
+        assert(lockBlocked, "Server blocks manual approval overlapping timeline.settings.protectedRanges");
+      } finally {
+        setCustomPlanProvider(prevProvider53);
+      }
+
+      await fetch(`${baseUrl}/api/projects/${proj53Id}`, { method: "DELETE" });
+      try {
+        for (const p of [s53VidPath, s53CutPath, s53MusPath]) {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        }
+      } catch {}
+
+      // =========================================================================
+      // Section 54: Milestone B — Multi-Shot Narrative Assembly & Context Motion Planner
+      // =========================================================================
+      console.log("\n[Section 54] Milestone B Multi-Shot Narrative Assembly, Motion Opportunity Planner & Audio Cleanup");
+      {
+        const bProjId = "proj_s54";
+        const bMainAsset = {
+          id: "ast_s54_main",
+          projectId: bProjId,
+          originalName: "yukti_pitch_raw.mp4",
+          fileSize: 12000000,
+          mimeType: "video/mp4",
+          width: 1920,
+          height: 1080,
+          duration: 38,
+          frameRate: "30",
+          videoCodec: "h264",
+          audioCodec: "aac",
+          format: "mp4",
+          role: "main" as const,
+          createdAt: new Date().toISOString()
+        };
+        const bCutAsset = {
+          id: "ast_s54_dash",
+          projectId: bProjId,
+          originalName: "yukti_dashboard_deployment.mp4",
+          fileSize: 4000000,
+          mimeType: "video/mp4",
+          width: 1920,
+          height: 1080,
+          duration: 16,
+          frameRate: "30",
+          videoCodec: "h264",
+          format: "mp4",
+          role: "cutaway" as const,
+          createdAt: new Date().toISOString()
+        };
+        const bTimeline = {
+          id: "tl_s54",
+          projectId: bProjId,
+          revision: 1,
+          settings: { frameRate: 30, width: 1920, height: 1080 },
+          tracks: [
+            {
+              id: "tr_s54_v",
+              name: "Video 1",
+              type: "video" as const,
+              index: 0,
+              enabled: true,
+              clips: [
+                { id: "c_s54_base", trackId: "tr_s54_v", assetId: bMainAsset.id, sourceStart: 0, sourceEnd: 38, timelineStart: 0 }
+              ]
+            }
+          ],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+        const bTxMap = new Map([
+          [
+            bMainAsset.id,
+            {
+              assetId: bMainAsset.id,
+              language: "en",
+              duration: 38,
+              text: "Most teams waste hours deploying microservices. So we built Yukti wait let me restart. Most teams spend six hours on release reviews. Here is how our dashboard fixes that live. Yukti cut deployment latency by 42% across three production clusters.",
+              segments: [
+                { id: 0, start: 0.4, end: 3.5, text: "Most teams spend hours deploying microservices.", words: [] },
+                { id: 1, start: 4.5, end: 7.2, text: "Most teams spend hours deploying microservices manual...", words: [] },
+                { id: 2, start: 8.2, end: 14.5, text: "Most teams spend six hours on every release review today.", words: [] },
+                { id: 3, start: 16.0, end: 23.0, text: "Here is how the Yukti dashboard automates rollback checks in realtime.", words: [] },
+                { id: 4, start: 25.0, end: 33.5, text: "Yukti cut deployment latency by 42% across three live teams!", words: [] }
+              ]
+            }
+          ]
+        ]);
+        const bScenesMap = new Map([
+          [
+            bCutAsset.id,
+            {
+              assetId: bCutAsset.id,
+              totalDuration: 16,
+              sceneCount: 3,
+              scenes: [
+                { id: "sc0", sceneIndex: 0, start: 0.0, end: 4.5, duration: 4.5, midTimestamp: 2.2 },
+                { id: "sc1", sceneIndex: 1, start: 4.5, end: 10.0, duration: 5.5, midTimestamp: 7.2 },
+                { id: "sc2", sceneIndex: 2, start: 10.0, end: 16.0, duration: 6.0, midTimestamp: 13.0 }
+              ]
+            }
+          ]
+        ]);
+
+        const s54Draft = composeCreativeDraft({
+          projectId: bProjId,
+          baseTimeline: bTimeline,
+          prompt: "Create a crisp startup pitch Reel around 25s introducing platform called Yukti with clean dialogue voice noise reduction, B-roll dashboard overlays, and stats",
+          assets: [bMainAsset, bCutAsset],
+          transcripts: bTxMap,
+          scenes: bScenesMap as any,
+          silences: new Map()
+        });
+
+        const varA = s54Draft.variants[0];
+        const varB = s54Draft.variants[1];
+        const vTrackA = varA.timelinePreview.tracks.find((t) => t.type === "video" && !t.role);
+        assert(
+          Boolean(varB) && (vTrackA?.clips?.length ?? 0) >= 2,
+          `Multi-beat narrative assembly produces >=2 non-overlapping base video clips (clips=${vTrackA?.clips?.length}) and A/B openings`
+        );
+        const firstA = vTrackA?.clips?.slice().sort((a, b) => a.timelineStart - b.timelineStart)[0];
+        assert(
+          firstA !== undefined && firstA.sourceStart >= 24.0,
+          `Variant A (Payoff-first) opens on 42% payoff beat (sourceStart=${firstA?.sourceStart})`
+        );
+        // Repeated take segment [0.4..7.2] should have been deduplicated in favor of clean complete take
+        const hasAbortedTake = vTrackA?.clips?.some((c) => c.sourceStart >= 3.8 && c.sourceEnd <= 7.5);
+        assert(!hasAbortedTake, "Repeated/aborted early take is filtered out cleanly in multi-beat plan");
+
+        // Multi-slot B-roll uses distinct non-overlapping scene windows (sc1 + sc2)
+        const brollOps = varA.operations.filter((o) => o.type === "add_broll_overlay");
+        assert(
+          brollOps.length >= 2 &&
+          Math.abs((brollOps[0].timeRange?.sourceStart ?? 0) - (brollOps[1].timeRange?.sourceStart ?? 0)) >= 1.5,
+          `Multi-slot B-roll selects distinct unused scene intervals (${brollOps.map((o) => o.timeRange?.sourceStart).join(" vs ")})`
+        );
+
+        // Motion planner grounded metrics + output mapping + restraint + no-graphics opt-out
+        const motionOps = varA.operations.filter((o) => o.type === "add_motion_item");
+        assert(
+          motionOps.length >= 1 &&
+          motionOps.some((m) => String(m.params.text).includes("42%")),
+          `Context-aware motion planner surfaces grounded 42% statistic callout (${motionOps.map((m) => m.params.text).join(" | ")})`
+        );
+
+        const audioMixOp = varA.operations.find((o) => o.type === "set_audio_mix");
+        assert(
+          audioMixOp?.params?.noiseReduction === true && audioMixOp?.params?.normalizeLoudness === true,
+          "Dialogue cleanup prompt maps noiseReduction & normalizeLoudness onto set_audio_mix"
+        );
+
+        const exactBrief = buildCreativeBrief({
+          projectId: bProjId,
+          baseTimeline: bTimeline,
+          prompt: "under 20s startup teaser cleanly normalize loudness",
+          assets: [bMainAsset],
+          transcripts: bTxMap,
+          scenes: new Map(),
+          silences: new Map()
+        });
+        assert(
+          exactBrief.durationMode === "maximum" && exactBrief.normalizeLoudness === true,
+          "buildCreativeBrief parses maximum duration constraint and normalizeLoudness intent"
+        );
+
+        const noGfx = planMotionOpportunities({
+          objective: "Trim tight with no graphics overlays",
+          mood: "balanced",
+          format: "9:16",
+          assembledBeats: [{ beat: varA.beats[0], timelineStart: 0, timelineEnd: 8 }],
+          transcripts: bTxMap,
+          sequenceDuration: 8
+        });
+        assert(noGfx.length === 0, "planMotionOpportunities produces 0 items when graphics disabled by prompt");
+      }
+
+      // =========================================================================
+      // Section 55: Milestone C — Blank/Black Cutaway Frame Probing & Recovery
+      // =========================================================================
+      console.log("\n[Section 55] Milestone C Blank/Black Cutaway Opening Probe");
+      const s55Path = path.join(tempDir, "agentcut_s55_black_intro_cutaway.mp4");
+      try {
+        await execFileAsync(ffmpegPath, [
+          "-nostdin", "-v", "error",
+          "-f", "lavfi", "-i", "color=c=black:size=640x360:rate=30:duration=1.5",
+          "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=3.0",
+          "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+          "-map", "[v]", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s55Path
+        ]);
+        const blackSample = await probeFrameLumaMetrics(s55Path, 0.2);
+        const usableSample = await probeFrameLumaMetrics(s55Path, 2.2);
+        assert(
+          blackSample !== null && blackSample.isBlankOrLowInfo === true &&
+          usableSample !== null && usableSample.isBlankOrLowInfo === false,
+          `probeFrameLumaMetrics distinguishes blank/black 0.2s edge (luma=${blackSample?.meanLuma}) from informative 2.2s frame (luma=${usableSample?.meanLuma}, std=${usableSample?.lumaStdDev})`
+        );
+
+        const probedCut = await findUsableCutawayStart(s55Path, 0, 4.5, []);
+        assert(
+          probedCut.visuallyConfirmed === true && probedCut.adjustedFromBlank === true && probedCut.sourceStart >= 1.5,
+          `findUsableCutawayStart skips black fade-in edge cleanly (sourceStart=${probedCut.sourceStart}s, reason=${probedCut.reason})`
+        );
+      } finally {
+        if (fs.existsSync(s55Path)) try { fs.unlinkSync(s55Path); } catch {}
+      }
+
+      // =========================================================================
+      // Section 56: Milestone D & Sec 18.6 — Comprehensive 18s Multi-Preset Portrait Export & Shorts E2E
+      // =========================================================================
+      console.log("\n[Section 56] Milestone D & Comprehensive 18s Synthetic Pipeline + Multi-Preset Export");
+      const proj56Res = await fetch(`${baseUrl}/api/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Section 56 Synthetic Full-Story Benchmark" })
+      });
+      const proj56Id = (await proj56Res.json()).data.id as string;
+
+      const s56MainPath = path.join(tempDir, "agentcut_s56_main_18s.mp4");
+      const s56Cut1Path = path.join(tempDir, "agentcut_s56_cut_dash.mp4");
+      const s56Cut2Path = path.join(tempDir, "agentcut_s56_cut_prod.mp4");
+      const s56MusPath = path.join(tempDir, "agentcut_s56_beat.wav");
+
+      try {
+        await execFileAsync(ffmpegPath, [
+          "-nostdin", "-v", "error",
+          "-f", "lavfi", "-i", "color=c=#1e293b:size=1280x720:rate=30:duration=18",
+          "-f", "lavfi", "-i", "sine=frequency=280:duration=18",
+          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-y", s56MainPath
+        ]);
+        await execFileAsync(ffmpegPath, [
+          "-nostdin", "-v", "error",
+          "-f", "lavfi", "-i", "color=c=#0284c7:size=1280x720:rate=30:duration=5",
+          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s56Cut1Path
+        ]);
+        await execFileAsync(ffmpegPath, [
+          "-nostdin", "-v", "error",
+          "-f", "lavfi", "-i", "color=c=#15803d:size=1280x720:rate=30:duration=5",
+          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", s56Cut2Path
+        ]);
+        await execFileAsync(ffmpegPath, [
+          "-nostdin", "-v", "error",
+          "-f", "lavfi", "-i", "sine=frequency=440:duration=16",
+          "-c:a", "pcm_s16le", "-y", s56MusPath
+        ]);
+
+        const uploadAsset56 = async (filePath: string, name: string, ct: string) => {
+          const buf = fs.readFileSync(filePath);
+          const pRes = await fetch(`${baseUrl}/api/projects/${proj56Id}/media/uploads/presign`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fileName: name, contentType: ct, size: buf.length })
+          });
+          const pJson = await pRes.json();
+          await globalThis.fetch(pJson.data.presignedUrl, { method: "PUT", headers: pJson.data.headers, body: buf });
+          const cRes = await fetch(`${baseUrl}/api/projects/${proj56Id}/media/uploads/${pJson.data.uploadId}/complete`, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({})
+          });
+          return (await cRes.json()).data.id as string;
+        };
+
+        const main56Id = await uploadAsset56(s56MainPath, "founder_pitch_18s.mp4", "video/mp4");
+        const cut56A = await uploadAsset56(s56Cut1Path, "dashboard_metrics_demo.mp4", "video/mp4");
+        const cut56B = await uploadAsset56(s56Cut2Path, "product_workflow_cut.mp4", "video/mp4");
+        const mus56Id = await uploadAsset56(s56MusPath, "groove_bed.wav", "audio/wav");
+
+        await fetch(`${baseUrl}/api/projects/${proj56Id}/media/${cut56A}/role`, {
+          method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: "cutaway" })
+        });
+        await fetch(`${baseUrl}/api/projects/${proj56Id}/media/${cut56B}/role`, {
+          method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: "cutaway" })
+        });
+        await fetch(`${baseUrl}/api/projects/${proj56Id}/media/${mus56Id}/role`, {
+          method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: "soundtrack" })
+        });
+
+        await fetch(`${baseUrl}/api/projects/${proj56Id}/timeline`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            settings: { width: 1280, height: 720, frameRate: 30 },
+            tracks: [
+              { id: "v56_1", index: 0, name: "Video 1", type: "video", enabled: true, clips: [{ id: "c56_base", trackId: "v56_1", assetId: main56Id, sourceStart: 0, sourceEnd: 18, timelineStart: 0 }] },
+              { id: "a56_1", index: 1, name: "Audio 1", type: "audio", enabled: true, clips: [] }
+            ]
+          })
+        });
+
+        // Seed 3-part narrative transcript + disk artifact so captions & render export succeed end-to-end
+        const tx56Path = resolveAssetTranscriptPath(proj56Id, main56Id);
+        fs.mkdirSync(path.dirname(tx56Path), { recursive: true });
+        const tx56Payload = {
+          language: "en",
+          duration: 18,
+          text: "Release cycles take too long. Introducing Yukti workflow platform. Teams cut deploy latency 42%.",
+          segments: [
+            { id: 0, start: 0.4, end: 4.8, text: "Release cycles take too long manually.", words: [] },
+            { id: 1, start: 6.0, end: 11.2, text: "Introducing Yukti workflow platform with product dashboard.", words: [] },
+            { id: 2, start: 12.2, end: 17.2, text: "Teams cut deploy latency 42% every week!", words: [] }
+          ]
+        };
+        fs.writeFileSync(tx56Path, JSON.stringify(tx56Payload));
+        await getDB().collection("transcriptions").insertOne({
+          _id: new ObjectId(),
+          projectId: proj56Id,
+          assetId: main56Id,
+          status: "completed",
+          model: "test-fixture",
+          duration: 18,
+          language: "en",
+          transcript: tx56Payload,
+          createdAt: new Date(),
+          updatedAt: new Date()
+        });
+
+        const fc56Res = await fetch(`${baseUrl}/api/projects/${proj56Id}/agent/first-cut`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Create a 16s vertical Short introducing platform called Yukti with clean dialogue, stats, and B-roll dashboard",
+            format: "9:16",
+            targetDurationSeconds: 16,
+            waitForAnalysisMs: 2500
+          })
+        });
+        const fc56JobId = (await fc56Res.json()).data?.id as string;
+        let fc56Done: { stage?: string; draftId?: string } | null = null;
+        for (let i = 0; i < 40; i++) {
+          await new Promise((r) => setTimeout(r, 200));
+          const jJson = await (await fetch(`${baseUrl}/api/projects/${proj56Id}/agent/first-cut/${fc56JobId}`)).json();
+          fc56Done = jJson.data ?? null;
+          if (fc56Done?.stage === "ready_for_review" || fc56Done?.stage === "failed") break;
+        }
+        assert(
+          fc56Done?.stage === "ready_for_review" && Boolean(fc56Done.draftId),
+          `Section 56 first-cut orchestration succeeded (stage=${fc56Done?.stage})`
+        );
+
+        const d56 = (await (await fetch(`${baseUrl}/api/projects/${proj56Id}/agent/drafts/${fc56Done!.draftId}`)).json()).data;
+        const app56Res = await fetch(`${baseUrl}/api/projects/${proj56Id}/agent/drafts/${d56.id}/approve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            variantId: "A",
+            planHash: d56.variants[0].planHash,
+            expectedTimelineRevision: 1
+          })
+        });
+        const app56Json = await app56Res.json();
+        assert(app56Res.status === 200 && app56Json.data?.timeline?.revision === 2, "Section 56 draft approval commits rev 2");
+
+        // Verify all 5 Motion Graphic Presets render pixel-distinct graphics into 720x1280 portrait export
+        const tlWithAll5Presets = {
+          settings: {
+            width: 720,
+            height: 1280,
+            frameRate: 30,
+            floatingCaptions: true,
+            motionItems: SUPPORTED_MOTION_PRESETS.map((preset, idx) => {
+              const meta = getMotionPresetMeta(preset);
+              return {
+                id: `mot_s56_${idx}`,
+                kind: "callout" as const,
+                preset,
+                start: 0.5 + idx * 3.0,
+                duration: 2.0,
+                text: `${meta.label}: 42%`,
+                position: meta.defaultPosition,
+                style: meta.defaultStyle,
+                animation: meta.defaultAnimation
+              };
+            })
+          },
+          tracks: [
+            { id: "v56_1", index: 0, name: "Video 1", type: "video", enabled: true, clips: [{ id: "c56_exp", trackId: "v56_1", assetId: main56Id, sourceStart: 0, sourceEnd: 16, timelineStart: 0 }] },
+            { id: "a56_mus", index: 1, name: "Music", type: "audio", role: "music", enabled: true, clips: [{ id: "c56_m", trackId: "a56_mus", assetId: mus56Id, sourceStart: 0, sourceEnd: 16, timelineStart: 0 }] }
+          ]
+        };
+        const put56Res = await fetch(`${baseUrl}/api/projects/${proj56Id}/timeline`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(tlWithAll5Presets)
+        });
+        assert(put56Res.status === 200, "Saved 720x1280 portrait timeline with all 5 motion presets");
+
+        const ren56Res = await fetch(`${baseUrl}/api/projects/${proj56Id}/render/jobs`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preset: "ultrafast", crf: 24, includeCaptions: false })
+        });
+        const ren56Json = await ren56Res.json();
+        const ren56Id = (ren56Json.data?.job?.id ?? ren56Json.data?.id) as string;
+        let ren56Done: { status?: string; error?: string } | null = null;
+        for (let i = 0; i < 60 && ren56Id; i++) {
+          await new Promise((r) => setTimeout(r, 300));
+          const rJson = await (await fetch(`${baseUrl}/api/projects/${proj56Id}/render/jobs/${ren56Id}`)).json();
+          ren56Done = rJson.data ?? null;
+          if (ren56Done?.status === "completed" || ren56Done?.status === "failed") break;
+        }
+        assert(
+          ren56Done?.status === "completed",
+          `Portrait 720x1280 export with all 5 motion presets succeeded (status=${ren56Done?.status}, err=${ren56Done?.error})`
+        );
+
+        const s56OutPath = path.join(tempDir, "agentcut_s56_all5_presets_portrait.mp4");
+        try {
+          const dl56 = await fetch(`${baseUrl}/api/projects/${proj56Id}/render/jobs/${ren56Id}/download`);
+          assert(dl56.status === 200, `Downloaded Section 56 portrait export (${dl56.status})`);
+          fs.writeFileSync(s56OutPath, Buffer.from(await dl56.arrayBuffer()));
+          const exp56Meta = await inspectVideo(s56OutPath);
+          assert(
+            exp56Meta.width === 720 && exp56Meta.height === 1280 && exp56Meta.duration >= 15.5,
+            `Section 56 exported portrait MP4 verified via ffprobe (${exp56Meta.width}x${exp56Meta.height}, ${exp56Meta.duration.toFixed(2)}s)`
+          );
+
+          // Probe decoded video frames across preset windows to verify graphics render AND clear cleanly
+          const frameNoGraphic = await probeFrameLumaMetrics(s56OutPath, 0.1);
+          const frameStatPreset = await probeFrameLumaMetrics(s56OutPath, 4.5); // during number-reveal-v1 (3.5..5.5s)
+          const frameProductPreset = await probeFrameLumaMetrics(s56OutPath, 10.5); // during product-reveal-v1 (9.5..11.5s)
+          assert(
+            frameNoGraphic !== null &&
+            frameStatPreset !== null && frameStatPreset.lumaStdDev > frameNoGraphic.lumaStdDev + 2.0 &&
+            frameProductPreset !== null && frameProductPreset.lumaStdDev > frameNoGraphic.lumaStdDev + 1.5,
+            `Decoded frames verify increased graphic contrast at preset timestamps over baseline portrait padding (bgStd=${frameNoGraphic?.lumaStdDev}, statStd=${frameStatPreset?.lumaStdDev}, prodStd=${frameProductPreset?.lumaStdDev})`
+          );
+        } finally {
+          if (fs.existsSync(s56OutPath)) try { fs.unlinkSync(s56OutPath); } catch {}
+        }
+      } finally {
+        await fetch(`${baseUrl}/api/projects/${proj56Id}`, { method: "DELETE" });
+        for (const p of [s56MainPath, s56Cut1Path, s56Cut2Path, s56MusPath]) {
+          if (fs.existsSync(p)) try { fs.unlinkSync(p); } catch {}
+        }
+      }
 
       // Clean up temporary disk files
       try {
@@ -6992,7 +9607,10 @@ frame=    3 fps=0.0 q=-0.0 Lsize=N/A time=00:00:03.04 bitrate=N/A
   } finally {
     if (sessionCookie) await fetch(baseUrl + "/api/auth/signout",{method:"POST"});
     await getDB().collection("accounts").deleteOne({email:testEmail});
+    if (wsHandle) await wsHandle.close();
+    redisHarness?.teardown();
     server!.close();
+    await mockS3?.close();
     await closeDB();
     process.exit(failed > 0 ? 1 : 0);
   }

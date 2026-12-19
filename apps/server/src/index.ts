@@ -1,5 +1,15 @@
+import { readinessCheck, validateProductionOrigin } from "./services/readiness.js";
 import { initGenerationQueue } from "./routes/generation.routes.js";
 import { startRenderDispatcher } from "./services/render-dispatch.js";
+import { getRedisConfig, closeRedisConnections } from "./config/redis.js";
+import { getS3Config } from "./services/object-storage.service.js";
+import {
+  startMediaAnalysisWorker,
+  startAgentWorker,
+  startFirstCutWorker,
+  closeQueues
+} from "./queues/bullmq.service.js";
+import { attachWebSocketServer } from "./services/websocket.service.js";
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -31,10 +41,13 @@ import {
 } from "./services/silence-detection.service.js";
 import { initTranscriptionIndexes } from "./services/transcription.service.js";
 import { registerTranscriptionWorkerShutdownHooks } from "./services/transcription-worker.service.js";
-import {
-  initSceneDetectionIndexes,
-  registerSceneDetectionShutdownHooks
-} from "./services/scene-detection.service.js";
+import { initSceneDetectionIndexes, registerSceneDetectionShutdownHooks } from "./services/scene-detection.service.js";
+import { initSpeakerDiarizationIndexes } from "./services/speaker-diarization.service.js";
+import { initBeatMapIndexes } from "./services/beat-map.service.js";
+import { initBeatProposalIndexes } from "./services/agent/beat-planner.service.js";
+import { initFirstCutIndexes, reconcileDanglingFirstCutJobs } from "./services/agent/first-cut.service.js";
+import { initShortIndexes } from "./routes/short.routes.js";
+import { initCreativeDraftIndexes } from "./services/agent/draft.service.js";
 import {
   initAgentRequestIndexes,
   registerAgentShutdownHooks,
@@ -61,6 +74,12 @@ const timelineSavePath = /^\/api\/projects\/[a-f0-9]{24}\/timeline\/?$/i;
 app.use((req,res,next) => {
   if (req.method === "PUT" && timelineSavePath.test(req.path)) return next();
   normalJson(req,res,next);
+});
+
+const ready=readinessCheck();
+app.get("/ready",async (_req,res)=>{
+  const ok=await ready();
+  res.set("Cache-Control","no-store").status(ok?200:503).json({status:ok?"ready":"unavailable"});
 });
 
 // Health Check Endpoint
@@ -102,6 +121,9 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 export async function startServer() {
   try {
+    if(process.env.NODE_ENV==="production")validateProductionOrigin();
+    getRedisConfig();
+    getS3Config();
     await connectDB();
     await initAccounts();
     await initMediaIndexes();
@@ -112,8 +134,15 @@ export async function startServer() {
     await initSilenceDetectionIndexes();
     await initTranscriptionIndexes();
     await initSceneDetectionIndexes();
+    await initSpeakerDiarizationIndexes();
+    await initBeatMapIndexes();
+    await initFirstCutIndexes();
+    await initShortIndexes();
+    await initCreativeDraftIndexes();
     await initAgentRequestIndexes();
     await reconcileDanglingExecutions();
+    await initBeatProposalIndexes();
+    await reconcileDanglingFirstCutJobs();
     registerPipelineShutdownHooks();
     registerAudioExtractionShutdownHooks();
     registerSilenceDetectionShutdownHooks();
@@ -121,15 +150,23 @@ export async function startServer() {
     registerSceneDetectionShutdownHooks();
     registerAgentShutdownHooks();
     const stopGenerations=await initGenerationQueue();
-    const stopRenderQueue=process.env.AGENTCUT_EXTERNAL_RENDER_WORKERS==="1" ? ()=>{} : startRenderDispatcher();
+    const stopRenderQueue=process.env.AGENTCUT_EXTERNAL_RENDER_WORKERS==="1" ? async ()=>{} : startRenderDispatcher();
+    startMediaAnalysisWorker();
+    startAgentWorker();
+    startFirstCutWorker();
     const server = app.listen(port, () => {
       console.log(`[Server] AgentCut API running on http://localhost:${port}`);
     });
+    const wsHandle = attachWebSocketServer(server);
     server.once("close",stopGenerations);
-    server.once("close",stopRenderQueue);
+    server.once("close",()=>{
+      void stopRenderQueue();
+      void wsHandle.close();
+      void closeQueues().then(() => closeRedisConnections());
+    });
     return server;
   } catch (err) {
-    console.error("[Server] Fatal startup error: Could not connect to MongoDB.", err);
+    console.error("[Server] Fatal startup error:", err);
     process.exit(1);
   }
 }

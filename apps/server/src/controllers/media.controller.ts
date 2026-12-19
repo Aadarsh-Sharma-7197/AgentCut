@@ -5,13 +5,24 @@ import fs from "fs";
 import { randomUUID } from "crypto";
 import multer from "multer";
 import {
-  getProjectMediaDir,
+  resolveAssetAnalysisAudioPath,
   resolveStoredFilePath,
+  getProjectMediaDir,
   getMaxUploadSizeBytes,
   SUPPORTED_EXTENSIONS
 } from "../config/storage.js";
+import {
+  ObjectStorageConfigurationError,
+  analysisAudioObjectKey,
+  getObjectStream,
+  headObject,
+  mediaObjectKey,
+  putObjectFromFile,
+  sceneFrameObjectKey
+} from "../services/object-storage.service.js";
 import { inspectVideo } from "../utils/ffprobe.js";
 import { prepareTimelineMedia } from "../services/picture-clip.js";
+import { isMediaAssetRole, MEDIA_ASSET_ROLES, type MediaAssetRole } from "@agentcut/shared";
 import * as projectService from "../services/project.service.js";
 import * as mediaService from "../services/media.service.js";
 import * as audioExtractionService from "../services/audio-extraction.service.js";
@@ -21,26 +32,31 @@ import * as sceneDetectionService from "../services/scene-detection.service.js";
 import * as mediaIntelligenceService from "../services/media-intelligence.service.js";
 import * as mediaIndexService from "../services/media-index.service.js";
 import { SearchError } from "../services/media-index.service.js";
-import { resolveAssetAnalysisAudioPath } from "../config/storage.js";
 import { setTimeout as delay } from "node:timers/promises";
+import { enqueueMediaAnalysisJob } from "../queues/bullmq.service.js";
+import { RedisConfigurationError } from "../config/redis.js";
 
-// Existing API clients may wait for completion. The editor asks to return once the job is visible.
-async function respondToAnalysis<T extends {status:string}>(req:Request,res:Response,work:Promise<T>,read:()=>Promise<T|null>) {
-  if(req.query.background!=="1"){res.json({data:await work});return;}
-  let closed=false;
-  async function accepted():Promise<T> {
-    while(!closed) {
-      await delay(150);
-      if(closed)break;
-      const item=await read();
-      if(item && ["queued","processing","detecting","extracting"].includes(item.status))return item;
+// Existing API clients may wait for completion. The editor asks to return once the job is queued in BullMQ.
+async function respondToAnalysis<T extends {status:string}>(
+  req:Request,
+  res:Response,
+  work:()=>Promise<T>,
+  read:()=>Promise<T|null>,
+  enqueue:()=>Promise<void>
+) {
+  if(req.query.background!=="1"){res.json({data:await work()});return;}
+  const current=await read();
+  if(current && current.status==="completed"){res.status(200).json({data:current});return;}
+  await enqueue();
+  for(let attempt=0;attempt<4;attempt++){
+    const item=await read();
+    if(item && ["queued","processing","detecting","extracting","completed","no_audio"].includes(item.status)){
+      res.status(item.status==="completed"||item.status==="no_audio"?200:202).json({data:item});
+      return;
     }
-    return work;
+    await delay(75);
   }
-  try {
-    const item=await Promise.race([work,accepted()]);
-    res.status(["queued","processing","detecting","extracting"].includes(item.status)?202:200).json({data:item});
-  } finally {closed=true;}
+  res.status(202).json({data:current ?? {status:"queued"}});
 }
 
 // Multer storage engine to save files directly into the project's media folder with a UUID
@@ -113,20 +129,34 @@ export async function uploadMediaHandler(req: Request, res: Response): Promise<v
     // Validate video stream and extract metadata using FFprobe
     uploadedFilePath = await prepareTimelineMedia(uploadedFilePath);
     const metadata = await inspectVideo(uploadedFilePath, /\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(req.file.originalname));
+    const storedFileName = path.basename(uploadedFilePath);
+    const mimeType = uploadedFilePath !== req.file.path ? "video/mp4" : req.file.mimetype || "video/mp4";
+    const s3Key = mediaObjectKey(projectId, storedFileName);
+    await putObjectFromFile(s3Key, uploadedFilePath, mimeType);
+    const rawRole = typeof req.body?.role === "string" ? req.body.role : undefined;
+    const isAudioOnly = /\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(req.file.originalname);
+    const role: MediaAssetRole = isMediaAssetRole(rawRole)
+      ? rawRole
+      : isAudioOnly
+        ? "soundtrack"
+        : "main";
 
     const asset = await mediaService.createMediaAsset({
       projectId,
       originalName: req.file.originalname,
-      storedFileName: path.basename(uploadedFilePath),
+      storedFileName,
+      s3Key,
       fileSize: metadata.fileSize || req.file.size,
-      mimeType: uploadedFilePath !== req.file.path ? "video/mp4" : req.file.mimetype || "video/mp4",
+      mimeType,
       duration: metadata.duration,
       width: metadata.width,
       height: metadata.height,
       frameRate: metadata.frameRate,
       videoCodec: metadata.videoCodec,
       audioCodec: metadata.audioCodec,
-      format: metadata.format
+      format: metadata.format,
+      role,
+      excludeFromExport: role === "reference"
     });
 
     res.status(201).json({ data: asset });
@@ -138,6 +168,11 @@ export async function uploadMediaHandler(req: Request, res: Response): Promise<v
       } catch (cleanupErr) {
         console.error("[MediaController] Failed to clean up rejected file:", cleanupErr);
       }
+    }
+
+    if (err instanceof ObjectStorageConfigurationError) {
+      res.status(503).json({ error: err.message });
+      return;
     }
 
     const message = err instanceof Error ? err.message : "Media inspection failed.";
@@ -215,20 +250,54 @@ export async function streamMediaHandler(req: Request, res: Response): Promise<v
       return;
     }
 
-    const filePath = resolveStoredFilePath(projectId, result.storedFileName);
-    if (!fs.existsSync(filePath)) {
-      res.status(404).json({ error: "Media file not found on disk." });
+    // Legacy pre-S3 local compatibility: stream from local disk when doc has no s3Key and file exists locally
+    const legacyPath = resolveStoredFilePath(projectId, result.storedFileName);
+    if (!result.s3Key && fs.existsSync(legacyPath)) {
+      const stat = fs.statSync(legacyPath);
+      if (stat.size > 0) {
+        const fileSize = stat.size;
+        const range = req.headers.range;
+        const contentType = result.mimeType || "video/mp4";
+        if (range) {
+          const parts = range.replace(/bytes=/, "").split("-");
+          const start = parseInt(parts[0], 10);
+          const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+          if (isNaN(start) || isNaN(end) || start > end || start >= fileSize || end >= fileSize) {
+            res.status(416).setHeader("Content-Range", `bytes */${fileSize}`);
+            res.end();
+            return;
+          }
+          res.writeHead(206, {
+            "Content-Range": `bytes ${start}-${end}/${fileSize}`,
+            "Accept-Ranges": "bytes",
+            "Content-Length": end - start + 1,
+            "Content-Type": contentType
+          });
+          fs.createReadStream(legacyPath, { start, end }).pipe(res);
+        } else {
+          res.writeHead(200, {
+            "Content-Length": fileSize,
+            "Content-Type": contentType,
+            "Accept-Ranges": "bytes"
+          });
+          fs.createReadStream(legacyPath).pipe(res);
+        }
+        return;
+      }
+    }
+
+    const s3Key = result.s3Key ?? mediaObjectKey(projectId, result.storedFileName);
+    const head = await headObject(s3Key);
+    if (!head || head.contentLength <= 0) {
+      res.status(404).json({ error: "Media file not found in S3 object storage." });
       return;
     }
 
-    const stat = fs.statSync(filePath);
-    const fileSize = stat.size;
+    const fileSize = head.contentLength;
     const range = req.headers.range;
-
-    const contentType = result.mimeType || "video/mp4";
+    const contentType = result.mimeType || head.contentType || "video/mp4";
 
     if (range) {
-      // Parse Range header e.g. "bytes=0-1000"
       const parts = range.replace(/bytes=/, "").split("-");
       const start = parseInt(parts[0], 10);
       const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
@@ -239,8 +308,9 @@ export async function streamMediaHandler(req: Request, res: Response): Promise<v
         return;
       }
 
+      const rangeHeader = `bytes=${start}-${end}`;
+      const { stream } = await getObjectStream(s3Key, rangeHeader);
       const chunkSize = end - start + 1;
-      const fileStream = fs.createReadStream(filePath, { start, end });
 
       res.writeHead(206, {
         "Content-Range": `bytes ${start}-${end}/${fileSize}`,
@@ -249,19 +319,24 @@ export async function streamMediaHandler(req: Request, res: Response): Promise<v
         "Content-Type": contentType
       });
 
-      fileStream.pipe(res);
+      stream.pipe(res);
     } else {
+      const { stream } = await getObjectStream(s3Key);
       res.writeHead(200, {
         "Content-Length": fileSize,
         "Content-Type": contentType,
         "Accept-Ranges": "bytes"
       });
 
-      fs.createReadStream(filePath).pipe(res);
+      stream.pipe(res);
     }
   } catch (err) {
     console.error("[MediaController] streamMedia error:", err);
     if (!res.headersSent) {
+      if (err instanceof ObjectStorageConfigurationError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
       res.status(500).json({ error: "Failed to stream media asset." });
     }
   }
@@ -300,10 +375,20 @@ export async function requestAudioExtractionHandler(req: Request, res: Response)
   }
 
   try {
-    await respondToAnalysis(req,res,audioExtractionService.requestAudioExtraction(projectId, assetId),()=>audioExtractionService.getAudioExtraction(projectId,assetId));
+    await respondToAnalysis(
+      req,
+      res,
+      () => audioExtractionService.requestAudioExtraction(projectId, assetId),
+      () => audioExtractionService.getAudioExtraction(projectId, assetId),
+      () => enqueueMediaAnalysisJob({ kind: "audio", projectId, assetId })
+    );
   } catch (err: unknown) {
+    if (err instanceof RedisConfigurationError) {
+      res.status(503).json({ error: err.message });
+      return;
+    }
     const message = err instanceof Error ? err.message : "Audio extraction failed.";
-    if (message.includes("not found on disk")) {
+    if (message.includes("not found on disk") || message.includes("not found in S3")) {
       res.status(404).json({ error: message });
       return;
     }
@@ -392,23 +477,28 @@ export async function streamAudioExtractionHandler(req: Request, res: Response):
   }
 
   try {
-    const audioPath = resolveAssetAnalysisAudioPath(projectId, assetId);
-    if (!fs.existsSync(audioPath)) {
-      res.status(404).json({ error: "Extracted audio file not found on disk." });
+    const audioKey = analysisAudioObjectKey(projectId, assetId);
+    const head = await headObject(audioKey);
+    if (!head || head.contentLength <= 0) {
+      res.status(404).json({ error: "Extracted audio file not found in S3 object storage." });
       return;
     }
 
-    const stat = fs.statSync(audioPath);
+    const { stream } = await getObjectStream(audioKey);
     res.writeHead(200, {
-      "Content-Length": stat.size,
+      "Content-Length": head.contentLength,
       "Content-Type": "audio/wav",
       "Accept-Ranges": "bytes"
     });
 
-    fs.createReadStream(audioPath).pipe(res);
+    stream.pipe(res);
   } catch (err: unknown) {
     console.error("[MediaController] streamAudioExtraction error:", err);
     if (!res.headersSent) {
+      if (err instanceof ObjectStorageConfigurationError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
       res.status(500).json({ error: "Failed to stream audio file." });
     }
   }
@@ -448,11 +538,18 @@ export async function detectSilenceHandler(req: Request, res: Response): Promise
   const { noiseThresholdDb, minDurationSeconds } = req.body || {};
 
   try {
-    await respondToAnalysis(req,res,silenceDetectionService.detectSilence(projectId, assetId, {
-      noiseThresholdDb,
-      minDurationSeconds
-    }),()=>silenceDetectionService.getSilenceDetection(projectId,assetId));
+    await respondToAnalysis(
+      req,
+      res,
+      () => silenceDetectionService.detectSilence(projectId, assetId, { noiseThresholdDb, minDurationSeconds }),
+      () => silenceDetectionService.getSilenceDetection(projectId, assetId),
+      () => enqueueMediaAnalysisJob({ kind: "silence", projectId, assetId, params: { noiseThresholdDb, minDurationSeconds } })
+    );
   } catch (err: unknown) {
+    if (err instanceof RedisConfigurationError) {
+      res.status(503).json({ error: err.message });
+      return;
+    }
     const message = err instanceof Error ? err.message : "Silence detection failed.";
     if (
       message.includes("extract audio before") ||
@@ -539,13 +636,18 @@ export async function requestTranscriptionHandler(req: Request, res: Response): 
   const { modelName, languageHint, device, computeType } = req.body || {};
 
   try {
-    await respondToAnalysis(req,res,transcriptionService.requestTranscription(projectId, assetId, {
-      modelName,
-      languageHint,
-      device,
-      computeType
-    }),()=>transcriptionService.getTranscription(projectId,assetId));
+    await respondToAnalysis(
+      req,
+      res,
+      () => transcriptionService.requestTranscription(projectId, assetId, { modelName, languageHint, device, computeType }),
+      () => transcriptionService.getTranscription(projectId, assetId),
+      () => enqueueMediaAnalysisJob({ kind: "transcription", projectId, assetId, params: { modelName, languageHint, device, computeType } })
+    );
   } catch (err: unknown) {
+    if (err instanceof RedisConfigurationError) {
+      res.status(503).json({ error: err.message });
+      return;
+    }
     const message = err instanceof Error ? err.message : "Transcription failed.";
     if (
       message.includes("extract audio before") ||
@@ -696,8 +798,18 @@ export async function requestSceneDetectionHandler(req: Request, res: Response):
       maxScenes: body.maxScenes !== undefined ? body.maxScenes : query.maxScenes
     };
 
-    await respondToAnalysis(req,res,sceneDetectionService.requestSceneDetection(projectId, assetId, rawParams),()=>sceneDetectionService.getSceneDetection(projectId,assetId));
+    await respondToAnalysis(
+      req,
+      res,
+      () => sceneDetectionService.requestSceneDetection(projectId, assetId, rawParams),
+      () => sceneDetectionService.getSceneDetection(projectId, assetId),
+      () => enqueueMediaAnalysisJob({ kind: "scenes", projectId, assetId, params: rawParams })
+    );
   } catch (err: unknown) {
+    if (err instanceof RedisConfigurationError) {
+      res.status(503).json({ error: err.message });
+      return;
+    }
     const msg = err instanceof Error ? err.message : "Failed to execute scene detection.";
     if (msg.includes("must be") || msg.includes("Invalid") || msg.includes("does not contain")) {
       res.status(400).json({ error: msg });
@@ -824,29 +936,53 @@ export async function getSceneFrameHandler(req: Request, res: Response): Promise
 
   try {
     const frame = await sceneDetectionService.getSceneFrame(projectId, assetId, analysisId, sceneId);
-    if (!frame) {
+    if (frame) {
+      const ifNoneMatch = req.headers["if-none-match"];
+      if (ifNoneMatch && (ifNoneMatch === frame.etag || ifNoneMatch === `W/${frame.etag}`)) {
+        res.status(304).end();
+        return;
+      }
+
+      res.writeHead(200, {
+        "Content-Type": "image/jpeg",
+        "Content-Length": frame.fileSize,
+        "Cache-Control": "private, max-age=86400, immutable",
+        "ETag": frame.etag
+      });
+
+      fs.createReadStream(frame.filePath).pipe(res);
+      return;
+    }
+
+    const frameKey = sceneFrameObjectKey(projectId, assetId, analysisId, sceneId);
+    const head = await headObject(frameKey);
+    if (!head || head.contentLength <= 0) {
       res.status(404).json({ error: "Scene frame not found." });
       return;
     }
 
-    // HTTP Caching: check If-None-Match header
+    const etag = head.eTag || `"${analysisId}-${sceneId}"`;
     const ifNoneMatch = req.headers["if-none-match"];
-    if (ifNoneMatch && (ifNoneMatch === frame.etag || ifNoneMatch === `W/${frame.etag}`)) {
+    if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === `W/${etag}`)) {
       res.status(304).end();
       return;
     }
 
+    const { stream } = await getObjectStream(frameKey);
     res.writeHead(200, {
       "Content-Type": "image/jpeg",
-      "Content-Length": frame.fileSize,
+      "Content-Length": head.contentLength,
       "Cache-Control": "private, max-age=86400, immutable",
-      "ETag": frame.etag
+      "ETag": etag
     });
-
-    fs.createReadStream(frame.filePath).pipe(res);
+    stream.pipe(res);
   } catch (err: unknown) {
     console.error("[MediaController] getSceneFrame error:", err);
     if (!res.headersSent) {
+      if (err instanceof ObjectStorageConfigurationError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
       res.status(500).json({ error: "Failed to stream scene frame." });
     }
   }

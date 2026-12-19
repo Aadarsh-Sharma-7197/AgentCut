@@ -1,6 +1,5 @@
 import { Request, Response } from "express";
 import { ObjectId } from "mongodb";
-import fs from "fs";
 import {
   type Timeline,
   type CreateRenderJobDTO,
@@ -11,7 +10,13 @@ import * as timelineService from "../services/timeline.service.js";
 import * as renderJobService from "../services/render-job.service.js";
 import { validateServerRenderPlan } from "../services/render-plan.service.js";
 import { RenderValidationError } from "../services/render-job.service.js";
-import { resolveExportFilePath } from "../config/storage.js";
+import {
+  ObjectStorageConfigurationError,
+  createPresignedGetUrl,
+  exportObjectKey,
+  getObjectStream,
+  headObject
+} from "../services/object-storage.service.js";
 
 import { loadCaptionSources, MissingTranscriptError } from "../services/caption-sources.js";
 import { buildCaptionSrt, buildCaptionVtt } from "../services/render-captions.js";
@@ -229,19 +234,29 @@ export async function downloadRenderJobOutputHandler(req: Request, res: Response
     }
 
     const fileName = job.outputMetadata?.outputFileName || `render_${jobId}.mp4`;
-    const filePath = resolveExportFilePath(projectId, fileName);
+    const key = exportObjectKey(projectId, fileName);
+    const head = await headObject(key);
 
-    if (!fs.existsSync(filePath)) {
-      res.status(404).json({ error: "Rendered output file was not found on disk." });
+    if (!head || head.contentLength <= 0) {
+      res.status(404).json({ error: "Rendered output file was not found in S3 object storage." });
       return;
     }
 
-    const stat = fs.statSync(filePath);
+    if (req.query.presigned === "1") {
+      const presignedUrl = await createPresignedGetUrl({
+        key,
+        downloadFileName: fileName,
+        expiresInSeconds: 3600
+      });
+      res.status(200).json({ data: { presignedUrl, fileName, expiresIn: 3600 } });
+      return;
+    }
+
+    const { stream } = await getObjectStream(key);
     res.setHeader("Content-Type", "video/mp4");
-    res.setHeader("Content-Length", stat.size);
+    res.setHeader("Content-Length", head.contentLength);
     res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
 
-    const stream = fs.createReadStream(filePath);
     stream.on("error", (err) => {
       console.error("[RenderController] Error streaming download:", err);
       if (!res.headersSent) {
@@ -251,6 +266,10 @@ export async function downloadRenderJobOutputHandler(req: Request, res: Response
     stream.pipe(res);
   } catch (err) {
     console.error("[RenderController] downloadRenderJobOutput error:", err);
+    if (err instanceof ObjectStorageConfigurationError) {
+      res.status(503).json({ error: err.message });
+      return;
+    }
     res.status(500).json({ error: "Failed to download rendered video." });
   }
 }

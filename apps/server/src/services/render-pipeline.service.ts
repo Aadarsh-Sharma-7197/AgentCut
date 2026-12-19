@@ -4,11 +4,13 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { cutDuration, defaultAudioMix, validAudioMix, musicFades, speechOnTimeline, type SpeechRange, fitClipEffects, validClipEffects, type RenderJob } from "@agentcut/shared";
 import { buildCaptionSrt, buildFloatingCaptions } from "./render-captions.js";
+import { prepareMotionAssets, type PreparedMotionAsset } from "./render-motion.js";
 import { loadCaptionSources } from "./caption-sources.js";
 import { type ServerResolvedRenderPlan, type ServerRenderClip } from "./render-plan.service.js";
 import { getFFmpegPath, checkFFmpegAvailable, validateFFmpegSafety } from "../utils/ffmpeg.js";
 import { inspectVideo, type FFprobeMetadata } from "../utils/ffprobe.js";
 import { resolveExportFilePath } from "../config/storage.js";
+import { ensureLocalObject, exportObjectKey, mediaObjectKey, putObjectFromFile } from "./object-storage.service.js";
 import * as renderJobService from "./render-job.service.js";
 import { validateServerRenderPlan } from "./render-plan.service.js";
 
@@ -61,7 +63,8 @@ export function buildFFmpegRenderArgs(
   plan: ServerResolvedRenderPlan,
   tmpOutputPath: string,
   captions = false,
-  animationFile?: string
+  animationFile?: string,
+  motionAssets: Omit<PreparedMotionAsset, "inputIdx">[] = []
 ): string[] {
   const allClips = [...plan.videoClips, ...plan.audioClips];
   const uniqueFilePaths = Array.from(new Set(allClips.map((c) => c.resolvedFilePath)));
@@ -72,6 +75,12 @@ export function buildFFmpegRenderArgs(
   for (const fp of uniqueFilePaths) {
     inputArgs.push("-i", fp);
   }
+  const indexedMotions: PreparedMotionAsset[] = motionAssets.map((m, idx) => {
+    const inputIdx = uniqueFilePaths.length + idx;
+    inputArgs.push("-loop", "1", "-i", m.pngPath);
+    return { ...m, inputIdx };
+  });
+  const srtInputIdx = uniqueFilePaths.length + indexedMotions.length;
 
   const filterChains: string[] = [];
 
@@ -82,6 +91,14 @@ export function buildFFmpegRenderArgs(
   let vCurrentTime = 0;
   const vLabels: string[] = [];
   const { width, height, frameRate } = plan.settings;
+  const cropFactor =
+    typeof plan.settings.cropXOffset === "number" && Number.isFinite(plan.settings.cropXOffset)
+      ? (0.5 + 0.5 * Math.max(-1, Math.min(1, plan.settings.cropXOffset))).toFixed(3)
+      : null;
+  const fitFilter =
+    width < height && cropFactor !== null
+      ? `crop='min(iw,ih*${width}/${height})':'min(ih,iw*${height}/${width})':'max(0,(iw-ow)*${cropFactor})':'max(0,(ih-oh)/2)',scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`
+      : `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`;
 
   for (let i = 0; i < sortedVideoClips.length; i++) {
     const clip = sortedVideoClips[i];
@@ -109,8 +126,7 @@ export function buildFFmpegRenderArgs(
       : "";
     filterChains.push(
       `[${inputIdx}:v]trim=start=${clip.sourceStart.toFixed(4)}:end=${clip.sourceEnd.toFixed(4)},` +
-      `setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
-      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${frameRate}${pushIn}${fades}${clipEffectFilters(clip,width,height,frameRate)}${plan.output.monochrome ? ",hue=s=0" : ""}${clipLabel}`
+      `setpts=PTS-STARTPTS,${fitFilter},setsar=1,fps=${frameRate}${pushIn}${fades}${clipEffectFilters(clip,width,height,frameRate)}${plan.output.monochrome ? ",hue=s=0" : ""}${clipLabel}`
     );
     const next=sortedVideoClips[i+1];
     const kind=next?.effects?.transition;
@@ -129,7 +145,7 @@ export function buildFFmpegRenderArgs(
       } else {
         const input=fileIndexMap.get(next.resolvedFilePath)!;
         const effect=kind==="slide"?"slideleft":kind==="wipe"?"wipeleft":"fade";
-        filterChains.push(`[${input}:v]trim=start=${next.sourceStart-seconds}:end=${next.sourceStart},setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${frameRate}${clipEffectFilters({...next,effects:next.effects && {...next.effects,zoom:0,fadeIn:0,fadeOut:0}},width,height,frameRate)}${plan.output.monochrome?",hue=s=0":""},tpad=stop_mode=clone:stop_duration=1,format=yuv444p[handle${i}]`);
+        filterChains.push(`[${input}:v]trim=start=${next.sourceStart-seconds}:end=${next.sourceStart},setpts=PTS-STARTPTS,${fitFilter},setsar=1,fps=${frameRate}${clipEffectFilters({...next,effects:next.effects && {...next.effects,zoom:0,fadeIn:0,fadeOut:0}},width,height,frameRate)}${plan.output.monochrome?",hue=s=0":""},tpad=stop_mode=clone:stop_duration=1,format=yuv444p[handle${i}]`);
         filterChains.push(`${shot}format=yuv444p[tail${i}];[tail${i}][handle${i}]xfade=transition=${effect}:duration=${seconds}:offset=${clip.duration-seconds},trim=duration=${clip.duration},format=yuv420p[join${i}]`);
       }
       shot=`[join${i}]`;
@@ -242,8 +258,12 @@ export function buildFFmpegRenderArgs(
   const mix = plan.audioMix ?? defaultAudioMix;
   if (!validAudioMix(mix)) throw new Error("Invalid audio mix.");
   let sound = "[outa]";
+  if (mix.noiseReduction === true) {
+    filterChains.push(`${sound}highpass=f=85,lowpass=f=12000,afftdn=nf=-24[cleaned_dlg]`);
+    sound = "[cleaned_dlg]";
+  }
   if (mix.dialogue !== 1) {
-    filterChains.push(`[outa]volume=${mix.dialogue}[dialogue]`);
+    filterChains.push(`${sound}volume=${mix.dialogue}[dialogue]`);
     sound = "[dialogue]";
   }
   if (beds.length) {
@@ -260,16 +280,52 @@ export function buildFFmpegRenderArgs(
     filterChains.push(`${sound}[music]amix=inputs=2:duration=first:normalize=0[mixed]`);
     sound="[mixed]";
   }
+  if (mix.normalizeLoudness === true) {
+    filterChains.push(`${sound}loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[norma]`);
+    sound = "[norma]";
+  }
   let picture = "[outv]";
   for (const [i, clip] of overlays.entries()) {
+    const blend=clip.effects?.transition==="dissolve" ? Math.min(clip.duration/2,clip.effects.transitionSeconds??0.18) : 0;
+    const alpha=blend ? `,format=yuva420p,fade=t=in:d=${blend}:alpha=1,fade=t=out:st=${clip.duration-blend}:d=${blend}:alpha=1` : "";
     const input = fileIndexMap.get(clip.resolvedFilePath)!;
     filterChains.push(
       `[${input}:v]trim=start=${clip.sourceStart}:end=${clip.sourceEnd},setpts=PTS-STARTPTS,` +
       `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,` +
-      `setsar=1,fps=${frameRate}${clipEffectFilters(clip,width,height,frameRate)}${plan.output.monochrome ? ",hue=s=0" : ""},setpts=PTS+${clip.timelineStart}/TB[cutaway${i}]`
+      `setsar=1,fps=${frameRate}${clipEffectFilters(clip,width,height,frameRate)}${plan.output.monochrome ? ",hue=s=0" : ""}${alpha},setpts=PTS+${clip.timelineStart}/TB[cutaway${i}]`
     );
     filterChains.push(`${picture}[cutaway${i}]overlay=eof_action=pass:repeatlast=0:enable='gte(t,${clip.timelineStart})*lt(t,${clip.timelineEnd})'[layer${i}]`);
     picture = `[layer${i}]`;
+  }
+  for (const [mIdx, m] of indexedMotions.entries()) {
+    const s = m.item.start;
+    const dur = Math.min(m.item.duration, Math.max(0.1, plan.duration - s));
+    const e = s + dur;
+    const enterSec = m.enterSec;
+    const exitSec = Math.min(m.exitSec, Math.max(0, dur - enterSec));
+    const motChain =
+      `[${m.inputIdx}:v]trim=duration=${dur.toFixed(4)},setpts=PTS-STARTPTS,format=rgba` +
+      (m.count ? `,fps=${frameRate},crop=iw:${m.layout.plateHeightPx}:0:'${m.layout.plateHeightPx}*floor(min(1,t/${m.count.duration})*${m.count.steps})'` : "") +
+      (enterSec > 0.001 ? `,fade=t=in:st=0:d=${enterSec.toFixed(4)}:alpha=1` : "") +
+      (exitSec > 0.001 ? `,fade=t=out:st=${Math.max(0, dur - exitSec).toFixed(4)}:d=${exitSec.toFixed(4)}:alpha=1` : "") +
+      `,fps=${frameRate},setpts=PTS+${s.toFixed(4)}/TB[mot${mIdx}]`;
+    const unitScale = Math.min(width / 1080, height / 1080);
+    const slide = 24 * Math.max(0.6, unitScale);
+    const xExpr =
+      enterSec > 0.001 || exitSec > 0.001
+        ? `${m.layout.baseLeftPx}` +
+          (enterSec > 0.001
+            ? `+if(lt(t-${s.toFixed(4)},${enterSec.toFixed(4)}),${slide.toFixed(2)}*pow(1-min(1,max(0,(t-${s.toFixed(4)})/${enterSec.toFixed(4)})),3),0)`
+            : "") +
+          (exitSec > 0.001
+            ? `-if(gt(t,${(e - exitSec).toFixed(4)}),${(slide * 0.55).toFixed(2)}*pow(1-min(1,max(0,(${e.toFixed(4)}-t)/${exitSec.toFixed(4)})),3),0)`
+            : "")
+        : `${m.layout.baseLeftPx}`;
+    filterChains.push(motChain);
+    filterChains.push(
+      `${picture}[mot${mIdx}]overlay=x='${xExpr}':y=${m.layout.baseTopPx}:shortest=0:eof_action=pass:repeatlast=0:enable='gte(t,${s.toFixed(4)})*lt(t,${e.toFixed(4)})'[mglayer${mIdx}]`
+    );
+    picture = `[mglayer${mIdx}]`;
   }
   if (animationFile) {
     if (!/^[a-f0-9-]+\.ass$/.test(animationFile)) throw new Error("Invalid caption filename.");
@@ -287,7 +343,7 @@ export function buildFFmpegRenderArgs(
     animationFile ? "[captioned]" : picture,
     "-map",
     sound,
-    ...(captions ? ["-map", `${uniqueFilePaths.length}:s:0`, "-c:s", "mov_text", "-disposition:s:0", "default"] : []),
+    ...(captions ? ["-map", `${srtInputIdx}:s:0`, "-c:s", "mov_text", "-disposition:s:0", "default"] : []),
     "-c:v",
     "libx264",
     "-pix_fmt",
@@ -511,6 +567,28 @@ export async function executeRenderJob(jobId: string, workerId?:string): Promise
     return renderJobService.updateRenderJobStatus(jobId, "failed", { error: errorMsg });
   }
 
+  // Hydrate S3 source clips to local worker scratch paths before FFmpeg/captions (preserving legacy local assets without s3Key)
+  try {
+    const seen = new Map<string, string>();
+    for (const clip of [...validation.resolvedPlan.videoClips, ...validation.resolvedPlan.audioClips]) {
+      if (!clip.s3Key && fs.existsSync(clip.resolvedFilePath) && fs.statSync(clip.resolvedFilePath).size > 0) {
+        continue;
+      }
+      const key = clip.s3Key ?? mediaObjectKey(projectId, path.basename(clip.resolvedFilePath));
+      if (!seen.has(clip.resolvedFilePath)) {
+        seen.set(clip.resolvedFilePath, key);
+      }
+    }
+    await Promise.all(
+      Array.from(seen.entries()).map(([localPath, key]) => ensureLocalObject(key, localPath))
+    );
+  } catch (s3Err) {
+    activeJobs.delete(jobId);
+    return renderJobService.updateRenderJobStatus(jobId, "failed", {
+      error: `Failed to download source media from S3: ${(s3Err as Error).message}`
+    });
+  }
+
   // Check FFmpeg availability
   const isFFmpegAvailable = await checkFFmpegAvailable();
   if (active.canceled) {
@@ -540,7 +618,8 @@ export async function executeRenderJob(jobId: string, workerId?:string): Promise
       if (plan.output.floatingCaptions) animation = buildFloatingCaptions(clips, transcripts, plan.settings.width, plan.settings.height, edits, plan.captionStyle ?? undefined, plan.captionStyleRanges ?? []);
       if (!subtitles && !animation) throw new Error("No transcribed speech falls within the exported clips.");
     }
-    args = buildFFmpegRenderArgs(validation.resolvedPlan, tmpFilePath, !!subtitles, animation ? animationFile : undefined);
+    const preparedMotions = await prepareMotionAssets(validation.resolvedPlan);
+    args = buildFFmpegRenderArgs(validation.resolvedPlan, tmpFilePath, !!subtitles, animation ? animationFile : undefined, preparedMotions);
     validateFFmpegSafety(args);
     const graphIndex=args.indexOf("-filter_complex");
     if (graphIndex >= 0 && args[graphIndex+1].length > 8000) {
@@ -690,6 +769,20 @@ export async function executeRenderJob(jobId: string, workerId?:string): Promise
       }
 
       const stat = fs.statSync(finalFilePath);
+      try {
+        await putObjectFromFile(
+          exportObjectKey(projectId, finalFileName),
+          finalFilePath,
+          "video/mp4"
+        );
+      } catch (uploadErr) {
+        const updated = await renderJobService.updateRenderJobStatus(jobId, "failed", {
+          error: `Failed to upload rendered output to S3: ${(uploadErr as Error).message}`
+        });
+        resolve(updated);
+        return;
+      }
+
       const updated = await renderJobService.updateRenderJobStatus(jobId, "completed", {
         progress: 100,
         outputMetadata: {

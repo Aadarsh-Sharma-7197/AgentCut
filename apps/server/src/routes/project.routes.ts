@@ -14,6 +14,7 @@ import { timelineRouter } from "./timeline.routes.js";
 import { renderRouter } from "./render.routes.js";
 import { generationRouter } from "./generation.routes.js";
 import { agentRouter } from "./agent.routes.js";
+import { shortRouter } from "./short.routes.js";
 
 export const projectRouter = Router();
 
@@ -48,4 +49,7 @@ projectRouter.use("/:projectId/render", renderRouter);
 
 // Mount agent runtime routes under /api/projects/:projectId/agent
 projectRouter.use("/:projectId/agent", agentRouter);
+
+// Mount master-derived editable Shorts routes under /api/projects/:projectId/shorts
+projectRouter.use("/:projectId/shorts", shortRouter);
 

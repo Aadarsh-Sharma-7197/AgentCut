@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { captionEntrance, captionStyleAt, resolveCaption, type Timeline, type TranscriptData, type Clip } from "@agentcut/shared";
+import { captionEntrance, captionStyleAt, resolveCaption, segmentCaptionPhrases, type Timeline, type TranscriptData, type Clip } from "@agentcut/shared";
 
 export function FloatingCaptionPreview({projectId,timeline,time,video}: {
   projectId:string; timeline:Timeline; time:number; video?:Clip;
@@ -30,7 +30,8 @@ export function FloatingCaptionPreview({projectId,timeline,time,video}: {
     return loaded?.transcript.segments.flatMap(s => {
       const edit = edits.get(s.id);
       const cue = resolveCaption(s,edit,clip.sourceStart,clip.sourceEnd);
-      return cue ? [{...cue,style:edit?.style}] : [];
+      if (!cue) return [];
+      return segmentCaptionPhrases(cue).map(p => ({ ...p, style: edit?.style }));
     }) ?? [];
   }, [assetId, loaded, clip, timeline.settings.captionEdits]);
   if (!clip || !loaded || loaded.asset!==assetId) return null;
@@ -55,8 +56,11 @@ export function FloatingCaptionPreview({projectId,timeline,time,video}: {
       <div style={{position:"absolute",bottom:(100-style.position)+"%",width:"100%",textAlign:"center",
         transform:`translateY(${rise}px) scale(${scale})`,transformOrigin:"bottom center",
         font:`bold ${size}px/1.15 ${style.font}`,color:style.color}}>
-        <span style={{background:style.background?"#101010":undefined,WebkitTextStroke:`${stroke*2}px #101010`,paintOrder:"stroke fill"}}>
-          {style.look === "highlight" && cue.words ? cue.words.map((w,i)=><span key={i} style={{color:sourceTime>=w.start && sourceTime<w.end?style.accent:undefined}}>{i?" ":""}{w.word.trim()}</span>) : cue.text}
+        <span style={{background:style.background?"#101010":undefined,WebkitTextStroke:`${stroke*2}px #101010`,paintOrder:"stroke fill",whiteSpace:"pre-line"}}>
+          {style.look === "highlight" && cue.words ? (() => {
+            const firstLineWords = cue.text.includes("\n") ? cue.text.split("\n")[0].trim().split(/\s+/).length : Infinity;
+            return cue.words.map((w,i)=><span key={i} style={{color:sourceTime>=w.start && sourceTime<w.end?style.accent:undefined}}>{i===0?"":i===firstLineWords?<br/>:" "}{w.word.trim()}</span>);
+          })() : cue.text}
         </span>
       </div>
     </foreignObject>

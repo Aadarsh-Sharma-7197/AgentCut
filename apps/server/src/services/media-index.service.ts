@@ -7,6 +7,11 @@ import { SilenceDetectionDocument } from "../models/silence-detection.model.js";
 import { TranscriptionDocument } from "../models/transcription.model.js";
 import { SceneDetectionDocument } from "../models/scene-detection.model.js";
 import { checkFrameStructuralIntegrityCached } from "./media-intelligence.service.js";
+import {
+  analysisTranscriptObjectKey,
+  ensureLocalObject,
+  sceneFrameObjectKey
+} from "./object-storage.service.js";
 import type {
   TranscriptData,
   TranscriptSegment,
@@ -390,6 +395,9 @@ export async function searchAssetSpeech(
   }
 
   const transcriptPath = resolveAssetTranscriptPath(projectId, assetId);
+  try {
+    await ensureLocalObject(analysisTranscriptObjectKey(projectId, assetId), transcriptPath);
+  } catch {}
   if (!fs.existsSync(transcriptPath)) {
     throw new SearchError(422, "Transcription analysis failed or transcript artifact is unavailable for this media asset.");
   }
@@ -588,6 +596,9 @@ export async function searchAssetScenes(
 
       // Canonical frame validation
       const framePath = resolveSceneFramePath(projectId, assetId, analysisId, s.id);
+      try {
+        await ensureLocalObject(sceneFrameObjectKey(projectId, assetId, analysisId, s.id), framePath);
+      } catch {}
       const isFrameValid = await checkFrameStructuralIntegrityCached(framePath, frameCache);
       const canonicalFrameUrl = isFrameValid
         ? `/api/projects/${projectId}/media/${assetId}/scenes/frames/${s.id}`
@@ -658,6 +669,9 @@ export async function searchAssetUnified(
   }
 
   const transcriptPath = resolveAssetTranscriptPath(projectId, assetId);
+  try {
+    await ensureLocalObject(analysisTranscriptObjectKey(projectId, assetId), transcriptPath);
+  } catch {}
   if (!fs.existsSync(transcriptPath)) {
     throw new SearchError(422, "Transcription analysis failed or transcript artifact is unavailable for this media asset.");
   }
@@ -712,6 +726,12 @@ export async function searchAssetUnified(
           sceneDoc._id.toHexString(),
           containingScene.id
         );
+        try {
+          await ensureLocalObject(
+            sceneFrameObjectKey(projectId, assetId, sceneDoc._id.toHexString(), containingScene.id),
+            framePath
+          );
+        } catch {}
         const isFrameValid = await checkFrameStructuralIntegrityCached(framePath, frameCache);
         matchedSceneInfo = {
           sceneId: containingScene.id,
@@ -895,6 +915,9 @@ export async function searchProjectIntelligence(
       const currentAsset = eligibleForSearch[currentIndex];
       const aId = currentAsset._id.toHexString();
       const transcriptPath = resolveAssetTranscriptPath(projectId, aId);
+      try {
+        await ensureLocalObject(analysisTranscriptObjectKey(projectId, aId), transcriptPath);
+      } catch {}
 
       // Check file existence
       if (!fs.existsSync(transcriptPath)) {

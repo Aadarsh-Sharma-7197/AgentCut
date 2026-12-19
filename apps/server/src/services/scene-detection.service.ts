@@ -17,6 +17,13 @@ import {
 } from "../models/scene-detection.model.js";
 import { getMediaAssetById } from "./media.service.js";
 import { getProjectById } from "./project.service.js";
+import {
+  ensureLocalObject,
+  mediaObjectKey,
+  putObjectFromFile,
+  sceneFrameObjectKey
+} from "./object-storage.service.js";
+import { publishProjectEvent } from "../queues/events.js";
 import { getFFmpegPath, checkFFmpegAvailable, validateFFmpegSafety } from "../utils/ffmpeg.js";
 import { inspectVideo } from "../utils/ffprobe.js";
 import type {
@@ -471,7 +478,7 @@ async function extractRepresentativeFrames(
             reject(err);
           });
 
-          proc.on("close", (code) => {
+          proc.on("close", async (code) => {
             job.activeFrameProcesses.delete(proc);
             if (job.canceled) {
               if (fs.existsSync(tempPath)) {
@@ -482,9 +489,14 @@ async function extractRepresentativeFrames(
             if (code === 0 && fs.existsSync(tempPath) && fs.statSync(tempPath).size > 0) {
               try {
                 fs.renameSync(tempPath, finalPath);
+                await putObjectFromFile(
+                  sceneFrameObjectKey(projectId, assetId, analysisId, scene.id),
+                  finalPath,
+                  "image/jpeg"
+                );
                 scene.frameAvailable = true;
               } catch (renameErr) {
-                console.error(`[SceneDetectionService] Failed to rename temp frame ${tempPath}:`, renameErr);
+                console.error(`[SceneDetectionService] Failed to finalize/upload frame ${tempPath}:`, renameErr);
               }
               resolve();
             } else {
@@ -617,8 +629,12 @@ export async function requestSceneDetection(
       }
 
       const videoFilePath = resolveStoredFilePath(projectId, mediaAssetData.storedFileName);
+      await ensureLocalObject(
+        mediaAssetData.s3Key ?? mediaObjectKey(projectId, mediaAssetData.storedFileName),
+        videoFilePath
+      );
       if (!fs.existsSync(videoFilePath)) {
-        throw new Error("Media file not found on disk.");
+        throw new Error("Media file not found in S3 or local cache.");
       }
 
       // C. Inspect video metadata
@@ -649,12 +665,22 @@ export async function requestSceneDetection(
 
       if (cachedDoc) {
         const cachedAnalysisDir = getSceneAnalysisDir(projectId, assetId, cachedDoc._id.toHexString());
-        if (fs.existsSync(cachedAnalysisDir)) {
-          const allFramesExist = (cachedDoc.scenes || []).every((s) => {
-            if (!s.frameAvailable) return true;
+        if (fs.existsSync(cachedAnalysisDir) || (cachedDoc.scenes || []).length > 0) {
+          let allFramesExist = true;
+          for (const s of cachedDoc.scenes || []) {
+            if (!s.frameAvailable) continue;
             const framePath = resolveSceneFramePath(projectId, assetId, cachedDoc._id.toHexString(), s.id);
-            return fs.existsSync(framePath);
-          });
+            try {
+              await ensureLocalObject(
+                sceneFrameObjectKey(projectId, assetId, cachedDoc._id.toHexString(), s.id),
+                framePath
+              );
+            } catch {}
+            if (!fs.existsSync(framePath)) {
+              allFramesExist = false;
+              break;
+            }
+          }
           if (allFramesExist) {
             return toSceneDetectionDTO(cachedDoc);
           }
@@ -776,6 +802,7 @@ export async function requestSceneDetection(
         throw new Error("Scene detection was canceled by user.");
       }
 
+      void publishProjectEvent({ type: "analysis:update", projectId, assetId, modality: "scenes", status: "completed" });
       return toSceneDetectionDTO(updatedDoc);
     } catch (err) {
       const termResult = await terminateJobProcesses(activeJob);
@@ -812,6 +839,7 @@ export async function requestSceneDetection(
         },
         { upsert: true }
       ).catch(() => {});
+      void publishProjectEvent({ type: "analysis:update", projectId, assetId, modality: "scenes", status: finalStatus, error: errMsg });
 
       throw err;
     } finally {
@@ -934,7 +962,11 @@ export async function cancelActiveSceneDetection(projectId: string, assetId: str
     { $set: { status: "canceled", error: "Scene detection was canceled by user.", updatedAt: new Date() } }
   );
 
-  return updateResult.modifiedCount > 0;
+  if (updateResult.modifiedCount > 0) return true;
+
+  // A concurrent request may have finished canceling and removed the in-memory job.
+  const latest = await col.findOne({ projectId, assetId }, { sort: { createdAt: -1, _id: -1 } });
+  return latest?.status === "canceled";
 }
 
 /**
@@ -1014,6 +1046,9 @@ export async function getSceneFrame(
   }
 
   const framePath = resolveSceneFramePath(projectId, assetId, analysisId, sceneId);
+  try {
+    await ensureLocalObject(sceneFrameObjectKey(projectId, assetId, analysisId, sceneId), framePath);
+  } catch {}
   if (!fs.existsSync(framePath)) {
     return null;
   }
