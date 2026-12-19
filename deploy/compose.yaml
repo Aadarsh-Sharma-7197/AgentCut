@@ -1,0 +1,81 @@
+name: agentcut-beta
+x-common: &common
+  restart: unless-stopped
+  logging:
+    driver: local
+    options: {max-size: "10m", max-file: "3"}
+services:
+  proxy:
+    <<: *common
+    image: caddy:2-alpine
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN}
+      REVIEWER_IP: ${REVIEWER_IP:?Set REVIEWER_IP}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+    depends_on:
+      app: {condition: service_healthy}
+  app:
+    <<: *common
+    image: agentcut:local
+    networks: [default, private]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    init: true
+    stop_grace_period: 60s
+    environment:
+      APP_ORIGIN: https://${DOMAIN:?Set DOMAIN}
+      MONGODB_URI: mongodb://mongo:27017/agentcut
+      MONGODB_DB_NAME: agentcut
+      REDIS_URL: redis://redis:6379
+      S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET}
+      S3_REGION: ${S3_REGION:?Set S3_REGION}
+      S3_USE_AWS_CREDENTIAL_CHAIN: "1"
+      RENDER_WORKER_CONCURRENCY: "1"
+      MAX_UPLOAD_SIZE_BYTES: "536870912"
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - media:/data
+      - models:/home/node/.cache
+    depends_on:
+      mongo: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/ready').then(r=>process.exit(r.ok?0:1))"]
+      interval: 20s
+      timeout: 8s
+      retries: 5
+  mongo:
+    <<: *common
+    image: mongo:7
+    command: ["mongod", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+    networks: [private]
+    volumes: ["database:/data/db"]
+    healthcheck:
+      test: ["CMD","mongosh","--quiet","--eval","db.adminCommand({ping:1})"]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+  redis:
+    <<: *common
+    image: redis:7-alpine
+    command: ["redis-server","--appendonly","yes","--maxmemory-policy","noeviction"]
+    networks: [private]
+    volumes: ["queue:/data"]
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+networks:
+  private:
+    internal: true
+volumes:
+  database:
+  queue:
+  certificates:
+  media:
+  models:

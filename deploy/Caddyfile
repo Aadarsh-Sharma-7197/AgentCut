@@ -1,0 +1,5 @@
+{$DOMAIN} {
+    @blocked not remote_ip {$REVIEWER_IP}
+    respond @blocked 403
+    reverse_proxy app:3001
+}
