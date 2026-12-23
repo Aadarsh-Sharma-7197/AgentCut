@@ -1,87 +1,98 @@
 # AgentCut
 
-AgentCut is a video editor you can direct in plain English. Ask it to remove repeated takes or change the captions, inspect exactly what it proposes, and keep editing the resulting timeline by hand.
+**Describe a video edit in plain English, review the proposed changes, then fine-tune the cut on a multi-track timeline.** AgentCut keeps the original media intact. The project stays editable after export.
 
-## A cut you can reproduce
+[Current editor source](https://github.com/Aadarsh-Sharma-7197/AgentCut/tree/codex/agentcut-first-cut) · [Run locally](#run-locally) · [Planner tests](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/agent/creative-planner.test.ts) · [Deployment guide](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/deploy/README.md)
 
-1. Import a spoken recording into the studio and transcribe it in **Source analysis**.
-2. In **Edit agent**, ask **“Remove the repeated copies. Keep the first complete take.”** Review the source ranges before approving.
-3. Ask **“Use yellow word highlighting, Verdana, and a pop entrance across the sequence.”** The approval card shows the actual caption settings. Open **Caption studio** to fine-tune them against the footage.
-4. Place an imported cutaway over the dialogue, save a version, and export an MP4. The source recording stays available for the next edit.
+![AgentCut editor with the media library, video preview, AI sidebar and multi-track timeline](https://raw.githubusercontent.com/Aadarsh-Sharma-7197/AgentCut/382453f532a0b5e16bf22238e9b486c26e11b5d4/docs/screenshots/editor-workspace.png)
 
-## Inside the studio
+## From a recording to a first cut
 
-| Area | What you can do |
-| --- | --- |
-| Media and analysis | Resume interrupted uploads, transcribe dialogue with word timings, detect scenes and pauses, find repeated takes, and label split-channel interview cues by microphone. |
-| Timeline | Split, trim, move, and layer clips. Apply transitions at cuts, adjust clip effects, mix dialogue and music, and restore a saved version. |
-| Edit agent | Inspect a proposed edit before applying it. For mixed requests, review supported operations alongside missing assets or capabilities. |
-| Captions | Style one cue, a time range, or a sequence. Adjust type, highlight color, outline, position, and entrance animation. |
-| Cutaways and Shorts | Import images, GIFs, and video, extract a still or loop from footage, review spoken highlights, and export portrait excerpts. Hosted video generation is an optional paid integration in the B-roll panel. |
-| Export | Queue FFmpeg renders, follow progress, and download finished MP4s. Independent workers can share the queue. |
+> Tighten the opening of this startup pitch. Keep the speaker’s explanation of the problem, cut to the prototype while they describe the solution, and bring the speaker back for the reveal.
 
-Chat can place an existing cutaway. Original image generation and automatic portrait reframing are open items for the chat workflow. A portrait excerpt export uses a source range. Review it separately from the edited master.
+1. **Import** the recording and a prototype shot. Transcribe the dialogue and inspect the detected scenes.
+2. **Review** the proposed cuts and B-roll placement in the AI sidebar. Check which source ranges would be used before approving the plan.
+3. **Refine** the result. Trim the cutaway, change the caption style, or undo the edit. Lock the opening before asking for another revision.
+4. **Export** an MP4 in the background. Reopen the project to make a different cut from the same source files.
+
+The agent can combine operations supported by the editor. Shot selection depends on available footage, and proposed timing still needs editorial review.
+
+<details>
+<summary>Explore the project dashboard and interactive demo</summary>
+
+![Project selection in AgentCut Studio](https://raw.githubusercontent.com/Aadarsh-Sharma-7197/AgentCut/382453f532a0b5e16bf22238e9b486c26e11b5d4/docs/screenshots/studio-dashboard.png)
+
+![Interactive editing demo with framing and caption controls](https://raw.githubusercontent.com/Aadarsh-Sharma-7197/AgentCut/382453f532a0b5e16bf22238e9b486c26e11b5d4/docs/screenshots/demo.png)
+
+</details>
+
+## How an edit works
+
+The timeline is the shared representation for manual edits, AI proposals and export. Gemini proposes structured operations. The server validates them before execution, and the editor records applied changes in the project history.
+
+| Stage | Implementation | Where to look |
+| --- | --- | --- |
+| Ingest | The browser uploads media in resumable parts using signed URLs. Private object storage holds the original files. | [Upload client](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/web/src/api/media.ts) · [S3 adapter](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/object-storage.service.ts) |
+| Analyze | FFmpeg and a Python worker extract audio, locate scenes and transcribe speech. Beat analysis can guide cutaway timing. | [Transcription](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/transcription-worker/worker.py) · [Beat detection](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/transcription-worker/beat_analysis.py) |
+| Plan | The planner considers transcript timing, source footage and locked ranges. Unsupported operations are checked against the editor’s capabilities. | [Creative planner](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/agent/creative-planner.service.ts) · [Validation](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/agent/plan-validator.ts) |
+| Edit | React displays clips, captions, motion graphics and audio layers. Shared TypeScript code applies operations and tracks undo and redo. | [Timeline UI](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/web/src/components/timeline/TimelineEditor.tsx) · [Execution](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/packages/shared/src/timeline/execution.ts) · [History](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/packages/shared/src/timeline/history.ts) |
+| Render | Express queues work with BullMQ and Redis. FFmpeg renders the timeline while the browser receives progress over WebSockets. | [Queues](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/queues/bullmq.service.ts) · [Render pipeline](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/render-pipeline.service.ts) |
+
+**One design decision worth inspecting** is what happens when the music analysis is unreliable. The planner preserves the proposed shot timing instead of snapping clips to uncertain beats. The [planner tests](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/agent/creative-planner.test.ts) also cover overlapping shots and preserving locked frames, effects and audio across revisions.
 
 ## Run locally
 
-Use Node.js 22, npm, MongoDB, and FFmpeg with FFprobe on your PATH. Local transcription also requires Python and the worker dependencies.
+The full editor and deployment files are on `codex/agentcut-first-cut`. The default branch contains an earlier application build.
 
-```sh
-npm ci
+```bash
+git clone --branch codex/agentcut-first-cut https://github.com/Aadarsh-Sharma-7197/AgentCut.git
+cd AgentCut
 ```
 
-Copy [the server environment example](apps/server/.env.example) to `apps/server/.env`. Set `MONGODB_URI` to a running MongoDB instance. For Gemini editing, set `GEMINI_API_KEY` and choose a model your key can access. Keep credentials on the server.
+### Quick verification with Docker
 
-```sh
-npm run build
+With Docker Compose and a Bash-compatible shell, run the isolated smoke test. No AWS account or Gemini key is required.
+
+```bash
+sh deploy/smoke.sh
+```
+
+This builds the Linux image, starts temporary MongoDB, Redis and S3Mock services, checks the Studio page and readiness endpoint, and verifies an object write, read and delete. It removes the temporary stack when finished. It does not leave an interactive editor running.
+
+### Interactive development
+
+Use Node.js 22, npm 10, MongoDB, Redis, an S3-compatible bucket, and FFmpeg with FFprobe on your PATH. Start MongoDB and Redis before running the API.
+
+```bash
+npm ci
+cp apps/server/.env.example apps/server/.env
+```
+
+Edit the [server environment file](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/.env.example) with your local database, queue and storage settings. Configure the bucket for browser uploads from `http://localhost:3000`. Clear the example Gemini key for manual editing or supply your own key for AI planning. Google sign-in is optional.
+
+For transcription and beat analysis, create the worker environment with Python 3.11.
+
+```bash
+python3 -m venv apps/transcription-worker/.venv
+apps/transcription-worker/.venv/bin/python -m pip install -r apps/transcription-worker/requirements.txt -r apps/transcription-worker/requirements-beats.txt
+```
+
+On Windows, use `py -3.11` for environment creation and `apps/transcription-worker/.venv/Scripts/python.exe` for installation.
+
+```bash
+npm run build -w @agentcut/shared
 npm run dev
 ```
 
-Open **http://localhost:3000** and create an account. Vite proxies API requests to port 3001. To enable transcription, follow the [Python worker setup](apps/transcription-worker/README.md). A first transcription may need to download model weights.
+Open [Studio](http://localhost:3000/studio). The API listens on port 3001. Check [readiness](http://localhost:3001/ready) if storage or queue operations fail.
 
-| Setting | Purpose |
-| --- | --- |
-| `AGENTCUT_DATA_DIR` | Persistent directory for source media, analysis artifacts, and exports. Defaults to `~/.agentcut`. |
-| `MAX_UPLOAD_SIZE_BYTES` | Per-file upload ceiling. Defaults to 2 GiB. |
-| `GOOGLE_OAUTH_CLIENT_ID` | Google Identity Services web client ID. Register the exact browser origin in Google Cloud. |
-| `APP_ORIGIN` | Exact public HTTPS origin for production write requests. |
-| `FAL_KEY` | Enables paid hosted B-roll generation. Imported media and local frame/GIF creation work independently. |
+## Tests and deployment
 
-## How an edit travels
+Run the timeline suite and focused server tests from the repository root after building the shared package.
 
-```mermaid
-flowchart LR
-  Studio[React studio] --> API[Express API]
-  API --> Planner[Gemini planner]
-  Planner --> Review[Operations for review]
-  Review --> Timeline[(Versioned timeline in MongoDB)]
-  Timeline --> Worker[FFmpeg render worker]
-  Media[(Source media and transcripts)] --> Worker
-  Worker --> MP4[MP4 export]
-```
-
-The web editor and API share the same TypeScript timeline model in [packages/shared](packages/shared). Approvals bind to a plan hash and timeline revision. When another edit changes the revision, the stale plan must be reviewed again.
-
-## Deployment
-
-**Vercel** builds from the repository root. The [deployment configuration](vercel.json) serves the web bundle and routes same-origin API requests to a Node function. Set a production `MONGODB_URI`, a separate `MONGODB_DB_NAME`, and the deployment’s `APP_ORIGIN` to enable accounts, projects, and saved timelines. The API entry point reports its media-worker status at `/api/health`.
-
-**Full media workflow.** The current media pipeline needs FFmpeg, Python, a long-running worker, and persistent media accessible by both API and worker. The Vercel function returns an explicit unavailable response for media-dependent routes until a durable media backend is connected. For a complete installation today, run the built server behind HTTPS with a persistent media mount and MongoDB backups.
-
-```sh
-npm run start -w @agentcut/server
-```
-
-The server starts one render dispatcher by default. For dedicated workers, set `AGENTCUT_EXTERNAL_RENDER_WORKERS=1` on the API and run `npm run render-worker -w @agentcut/server` on each worker with the same database and media directory. The authenticated project render timings endpoint reports p95 queue and processing times for up to 100 completed exports.
-
-## Verification
-
-```sh
-npm run build
-npm run typecheck
+```bash
 npm test -w @agentcut/shared
-node --import tsx apps/web/src/test-agent-workflow.ts
-npm run test:export -w @agentcut/server
+node --import tsx --test apps/server/src/services/agent/creative-planner.test.ts apps/server/src/services/readiness.test.ts
 ```
 
-The export acceptance suite starts a temporary MongoDB instance and two render workers. It exercises upload, approval, undo, image and GIF handling, caption and B-roll rendering, and downloaded MP4 streams. It requires `mongod`, `ffmpeg`, and `ffprobe` on PATH. The separate [live spoken-edit test](apps/server/tests/spoken-edit.mjs) also needs a configured Gemini account and local speech model.
+The [single-host deployment](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/deploy/compose.yaml) runs the app, MongoDB, Redis and Caddy on AWS EC2 with private S3 storage. The checked-in configuration restricts access to a reviewer IP and runs one render at a time. The [release checklist](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/docs/release-checks.md) covers export fidelity, interrupted uploads, worker recovery and load testing.
