@@ -1,0 +1,63 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: agentcut-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    container_name: agentcut-minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:-agentcut}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-agentcut_secret_key}
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 ${S3_ACCESS_KEY_ID:-agentcut} ${S3_SECRET_ACCESS_KEY:-agentcut_secret_key} &&
+      mc mb --ignore-existing local/${S3_BUCKET:-agentcut} &&
+      cat << 'EOF' > /tmp/cors.json
+      {
+        \"CORSRules\": [
+          {
+            \"AllowedOrigins\": [\"http://localhost:3000\", \"http://127.0.0.1:3000\", \"http://localhost:3001\"],
+            \"AllowedMethods\": [\"GET\", \"PUT\", \"POST\", \"HEAD\"],
+            \"AllowedHeaders\": [\"*\"],
+            \"ExposeHeaders\": [\"ETag\", \"Content-Range\", \"Accept-Ranges\", \"Content-Length\"],
+            \"MaxAgeSeconds\": 3600
+          }
+        ]
+      }
+      EOF
+      mc anonymous set none local/${S3_BUCKET:-agentcut} &&
+      (mc cors set local/${S3_BUCKET:-agentcut} /tmp/cors.json || true) &&
+      exit 0
+      "
+
+volumes:
+  redis_data:
+  minio_data:

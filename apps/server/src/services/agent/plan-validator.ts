@@ -1,4 +1,4 @@
-import { transitions, validStylePatch } from "@agentcut/shared";
+import { transitions, validStylePatch, SUPPORTED_MOTION_PRESETS } from "@agentcut/shared";
 import crypto from "crypto";
 import type {
   AgentEditingPlan,
@@ -256,6 +256,53 @@ export function validateEditingPlan(
       if (!effectiveClipId) {
         throw new AgentValidationError(`Operation at index ${i} (delete_clip) requires a 'clipId'.`);
       }
+    } else if (type === "insert_source_range") {
+      const effectiveAssetId = assetId || (typeof params.assetId === "string" ? params.assetId.trim() : undefined);
+      if (!effectiveAssetId) {
+        throw new AgentValidationError(`Operation at index ${i} (insert_source_range) requires an 'assetId'.`);
+      }
+      const sStart = timeRange?.sourceStart;
+      const sEnd = timeRange?.sourceEnd;
+      const tStart = timeRange?.timelineStart;
+      if (
+        typeof sStart !== "number" ||
+        typeof sEnd !== "number" ||
+        typeof tStart !== "number" ||
+        !Number.isFinite(sStart) ||
+        !Number.isFinite(sEnd) ||
+        !Number.isFinite(tStart) ||
+        sStart < 0 ||
+        sEnd <= sStart ||
+        tStart < 0
+      ) {
+        throw new AgentValidationError(
+          `Operation at index ${i} (insert_source_range) requires valid timeRange { sourceStart >= 0, sourceEnd > sourceStart, timelineStart >= 0 }.`
+        );
+      }
+    } else if (type === "add_motion_item") {
+      const start = typeof timeRange?.timelineStart === "number"
+        ? timeRange.timelineStart
+        : (typeof params.start === "number" ? params.start : undefined);
+      const text = typeof params.text === "string" ? params.text.trim() : "";
+      if (start === undefined || !Number.isFinite(start) || start < 0) {
+        throw new AgentValidationError(`Operation at index ${i} (add_motion_item) requires a non-negative start time.`);
+      }
+      if (!text || text.length > 48 || /[\r\n<>]/.test(text)) {
+        throw new AgentValidationError(`Operation at index ${i} (add_motion_item) requires plain text (1-48 chars, no HTML).`);
+      }
+      if (params.preset !== undefined && (typeof params.preset !== "string" || !(SUPPORTED_MOTION_PRESETS as readonly string[]).includes(params.preset))) {
+        throw new AgentValidationError(`Operation at index ${i} (add_motion_item) has unsupported preset '${String(params.preset)}'.`);
+      }
+    } else if (type === "update_motion_item") {
+      const motionId = typeof params.motionId === "string" ? params.motionId.trim() : "";
+      if (!motionId) {
+        throw new AgentValidationError(`Operation at index ${i} (update_motion_item) requires a 'motionId'.`);
+      }
+    } else if (type === "remove_motion_item") {
+      const motionId = typeof params.motionId === "string" ? params.motionId.trim() : "";
+      if (!motionId) {
+        throw new AgentValidationError(`Operation at index ${i} (remove_motion_item) requires a 'motionId'.`);
+      }
     }
 
     // Evidence references validation
@@ -354,6 +401,11 @@ export async function validateEditingPlanAgainstProject(
       if (!assetRecord) {
         throw new AgentValidationError(
           `Operation ${i} (${op.type}) references asset '${targetAssetId}' which does not exist in project '${projectId}'.`
+        );
+      }
+      if (assetRecord.asset.role === "reference" || assetRecord.asset.excludeFromExport === true) {
+        throw new AgentValidationError(
+          `Operation ${i} (${op.type}) cannot use style reference asset '${assetRecord.asset.originalName}'. Reference assets are analysis-only and excluded from timelines and exports.`
         );
       }
 

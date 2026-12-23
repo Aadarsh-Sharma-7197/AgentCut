@@ -1,7 +1,18 @@
 import assert from "node:assert";
 import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
+// Only the fixture runner can supply these disposable project identifiers.
+const {UI_BASE,UI_COOKIE,UI_PROJECT,UI_ASSET,UI_SIZE,AGENTCUT_DATA_DIR}=process.env;
+if(!UI_PROJECT || !UI_ASSET || !UI_COOKIE || !UI_SIZE || !AGENTCUT_DATA_DIR || !UI_BASE ||
+  !/^http:\/\/127\.0\.0\.1:\d+$/.test(UI_BASE))throw Error("Use npm test -w @agentcut/web");
+const nativeFetch=globalThis.fetch;
+globalThis.fetch=async(input,init)=>{
+  const url=new URL(input instanceof Request?input.url:input);
+  if(!["http://localhost:3000","http://localhost:3001"].includes(url.origin))return nativeFetch(input,init);
+  const headers=new Headers(init?.headers);
+  headers.set("cookie",UI_COOKIE);
+  return nativeFetch(UI_BASE+url.pathname+url.search,{...init,headers,redirect:"error"});
+};
 import {
   calculatePixelsPerSecond,
   timeToPixels,
@@ -37,6 +48,7 @@ import {
   addClip,
   validateTimeline,
   TimelineHistory,
+  executeEditingPlanNonBlocking,
   timelineTimeToSourceTime,
   sourceTimeToTimelineTime,
   findNextVideoClipAfterTime,
@@ -55,6 +67,7 @@ import {
   getRenderJobDownloadUrl
 } from "./api/render.js";
 import { TimelineSaveQueue } from "./utils/timelineSaveQueue.js";
+import { uploadMediaAsset } from "./api/media.js";
 
 console.log("=== AgentCut Timeline UI & Interactive Operations Verification Suite ===\n");
 
@@ -674,12 +687,12 @@ async function runAllTests() {
     assert.strictEqual(viteRes.status, 200);
     const htmlText = await viteRes.text();
     assert(htmlText.includes("AgentCut"), "Vite serves HTML with AgentCut title");
-    console.log("  ✓ PASS: Vite dev server running on http://localhost:3000 and serving index.html");
+    console.log("  ✓ PASS: Vite dev server running on isolated loopback port and serving index.html");
     passed++;
 
     // 11. End-to-End Real Project Timeline Drag and Persistence Test
     console.log("\n[Suite 11] Real Project Interactive Clip Drag & Persistence E2E Test");
-    const realProjectId = "6af851b5d8c9874f24593e12"; // "My Project"
+    const realProjectId = UI_PROJECT!;
 
     // 1. Fetch current timeline for real project via Vite proxy and ensure clean baseline
     let tlCurrent = await fetchProjectTimeline(realProjectId);
@@ -695,7 +708,7 @@ async function runAllTests() {
           clips: [
             {
               id: "cl_actual_video_01",
-              assetId: "6af851e1d8c9874f24593e13",
+              assetId: UI_ASSET!,
               trackId: tlCurrent.tracks[0].id,
               sourceStart: 0,
               sourceEnd: 30,
@@ -753,7 +766,7 @@ async function runAllTests() {
     // Persist split timeline to database
     const savedSplit = await saveProjectTimeline(realProjectId, splitResult.timeline);
     assert.strictEqual(savedSplit.tracks[0].clips.length, 2, "Persisted timeline contains 2 segments");
-    console.log("  ✓ Successfully persisted split clip to MongoDB Atlas");
+    console.log("  ✓ Successfully persisted split clip to the isolated MongoDB fixture");
     passed++;
 
     // Fresh GET verification
@@ -1001,7 +1014,7 @@ async function runAllTests() {
     assert.strictEqual(savedLeftTrim.tracks[0].clips[0].timelineStart, 5.0, "Saved left-trimmed timelineStart is 5.0s");
     assert.strictEqual(savedLeftTrim.tracks[0].clips[0].sourceStart, 5.0, "Saved left-trimmed sourceStart is 5.0s");
     assert.strictEqual(savedLeftTrim.tracks[0].clips[0].sourceEnd, 30.0, "Saved left-trimmed sourceEnd is 30.0s");
-    console.log("  ✓ Successfully persisted left trim (start: 5.0s, duration: 25.0s) to MongoDB Atlas");
+    console.log("  ✓ Successfully persisted left trim (start: 5.0s, duration: 25.0s) to the isolated MongoDB fixture");
     passed++;
 
     // 2. Fresh GET to verify left trim durability
@@ -1017,7 +1030,7 @@ async function runAllTests() {
     assert.strictEqual(savedRightTrim.tracks[0].clips[0].timelineStart, 5.0, "Right trim preserves timelineStart at 5.0s");
     assert.strictEqual(savedRightTrim.tracks[0].clips[0].sourceStart, 5.0, "Right trim preserves sourceStart at 5.0s");
     assert.strictEqual(savedRightTrim.tracks[0].clips[0].sourceEnd, 20.0, "Right trim sets sourceEnd to 20.0s");
-    console.log("  ✓ Successfully persisted right trim (source: 5.0s-20.0s, duration: 15.0s) to MongoDB Atlas");
+    console.log("  ✓ Successfully persisted right trim (source: 5.0s-20.0s, duration: 15.0s) to the isolated MongoDB fixture");
     passed++;
 
     // 4. Fresh GET to verify right trim durability
@@ -1233,7 +1246,7 @@ async function runAllTests() {
     const savedAfterDelete = await saveProjectTimeline(realProjectId, deletedSegment1Tl);
     assert.strictEqual(savedAfterDelete.tracks[0].clips.length, 1, "Persisted timeline has 1 clip after deletion");
     assert.strictEqual(savedAfterDelete.tracks[0].clips[0].id, splitForDel.secondClip.id, "Remaining clip is segment 2");
-    console.log("  ✓ Successfully deleted clip from real timeline and persisted to MongoDB Atlas");
+    console.log("  ✓ Successfully deleted clip from real timeline and persisted to the isolated MongoDB fixture");
     passed++;
 
     // 3. Fresh GET to verify deletion durability
@@ -1257,7 +1270,7 @@ async function runAllTests() {
     passed++;
 
     // b. Verify physical media file on disk is completely untouched
-    const defaultStoragePath = path.join(os.homedir(), ".agentcut", "projects", realProjectId, "media");
+    const defaultStoragePath = path.join(AGENTCUT_DATA_DIR!, "projects", realProjectId, "media");
     assert(fs.existsSync(defaultStoragePath), "Project media directory exists on disk");
     const mediaFiles = fs.readdirSync(defaultStoragePath);
     assert(mediaFiles.length >= 1, "Physical media file exists in project storage directory");
@@ -1441,7 +1454,7 @@ async function runAllTests() {
     liveHistory.push(liveMoved);
     await saveProjectTimeline(realProjectId, liveMoved);
     const getAfterMove = await fetchProjectTimeline(realProjectId);
-    assert.strictEqual(getAfterMove!.tracks[0].clips[0].timelineStart, 15.0, "Move persisted to MongoDB Atlas");
+    assert.strictEqual(getAfterMove!.tracks[0].clips[0].timelineStart, 15.0, "Move persisted to the isolated MongoDB fixture");
 
     // 3. Undo Move -> Persist undone state to MongoDB
     const liveUndoneMove = liveHistory.undo()!;
@@ -1501,7 +1514,7 @@ async function runAllTests() {
     passed++;
 
     // 10. CRITICAL MEDIA SAFETY: Verify physical media file on disk is untouched
-    const diskMediaDir = path.join(os.homedir(), ".agentcut", "projects", realProjectId, "media");
+    const diskMediaDir = path.join(AGENTCUT_DATA_DIR!, "projects", realProjectId, "media");
     const diskFiles = fs.readdirSync(diskMediaDir);
     assert(diskFiles.length >= 1, "Video file exists on disk");
     const videoDiskStat = fs.statSync(path.join(diskMediaDir, diskFiles[0]));
@@ -2139,7 +2152,7 @@ async function runAllTests() {
     passed++;
 
     // 5. CRITICAL MEDIA SAFETY: Verify physical video file on disk is untouched
-    const realDiskDir = path.join(os.homedir(), ".agentcut", "projects", realProjectId, "media");
+    const realDiskDir = path.join(AGENTCUT_DATA_DIR!, "projects", realProjectId, "media");
     const rFiles = fs.readdirSync(realDiskDir);
     assert(rFiles.length >= 1);
     const vStat = fs.statSync(path.join(realDiskDir, rFiles[0]));
@@ -2480,7 +2493,7 @@ async function runAllTests() {
     const assetsList = checkAssetsJson.data || [];
     assert(assetsList.length >= 1, "Media asset catalog preserved in database");
 
-    const diskMediaDir23 = path.join(os.homedir(), ".agentcut", "projects", realProjectId, "media");
+    const diskMediaDir23 = path.join(AGENTCUT_DATA_DIR!, "projects", realProjectId, "media");
     const diskMediaFiles23 = fs.readdirSync(diskMediaDir23);
     assert(diskMediaFiles23.length >= 1);
     const dStat23 = fs.statSync(path.join(diskMediaDir23, diskMediaFiles23[0]));
@@ -2787,11 +2800,11 @@ async function runAllTests() {
     passed++;
 
     // 7. Verify physical video file on disk remains read-only and intact
-    const diskMediaDir25 = path.join(os.homedir(), ".agentcut", "projects", realProjectId, "media");
+    const diskMediaDir25 = path.join(AGENTCUT_DATA_DIR!, "projects", realProjectId, "media");
     const diskMediaFiles25 = fs.readdirSync(diskMediaDir25);
     const dStat25 = fs.statSync(path.join(diskMediaDir25, diskMediaFiles25[0]));
-    assert.strictEqual(dStat25.size, 630675104, "Original physical media file remains completely untouched");
-    console.log("  ✓ 7. CRITICAL SAFETY: Physical video file intact on disk (630675104 bytes)");
+    assert.strictEqual(dStat25.size, Number(UI_SIZE), "Original physical media file remains completely untouched");
+    console.log("  ✓ 7. CRITICAL SAFETY: Physical video file intact on disk (original fixture size)");
     passed++;
 
     // ----------------------------------------------------
@@ -2846,13 +2859,163 @@ async function runAllTests() {
 
     // 5. Verify physical media file on disk remains completely untouched
     const dStat26 = fs.statSync(path.join(diskMediaDir25, diskMediaFiles25[0]));
-    assert.strictEqual(dStat26.size, 630675104, "Original physical media file remains completely untouched");
-    console.log("  ✓ 5. CRITICAL POLICY: Original physical media file intact (630675104 bytes)");
+    assert.strictEqual(dStat26.size, Number(UI_SIZE), "Original physical media file remains completely untouched");
+    console.log("  ✓ 5. CRITICAL POLICY: Original physical media file intact (original fixture size)");
     passed++;
   } catch (err) {
     console.error("  ✗ FAIL: Live Vite dev server / proxy test failed:", err);
     failed++;
   }
+
+  // ----------------------------------------------------
+  // Suite 27: Direct S3 Presigned Upload & Non-Blocking 500+ Ops UI Budget
+  // ----------------------------------------------------
+  console.log("\n[Suite 27] Direct S3 Presigned Upload & 500+ Ops UI Responsiveness");
+
+  await test("uploadMediaAsset executes resumable multipart init -> part presign -> direct PUT -> complete S3 flow", async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: Array<{ url: string; method: string }> = [];
+    const fakeAsset: MediaAsset = {
+      id: "asset_s3_1",
+      projectId: "proj_s3_1",
+      originalName: "direct_s3.mp4",
+      fileSize: 6000000,
+      mimeType: "video/mp4",
+      duration: 12,
+      width: 1280,
+      height: 720,
+      frameRate: "30",
+      videoCodec: "h264",
+      audioCodec: "aac",
+      format: "mp4",
+      createdAt: new Date().toISOString()
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method || "GET";
+      calls.push({ url, method });
+      if (url.endsWith("/media/uploads")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              uploadId: "up_123",
+              s3Key: "projects/proj_s3_1/media/up_123.mp4",
+              partBytes: 5 * 1024 * 1024,
+              totalParts: 2,
+              uploadedParts: [1], // Simulate resuming with part 1 already uploaded
+              completed: false
+            }
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/media/uploads/up_123/parts/2/presign")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              partNumber: 2,
+              presignedUrl: "https://s3.mock.local/agentcut/projects/proj_s3_1/media/up_123.mp4?partNumber=2&uploadId=u",
+              method: "PUT",
+              headers: {},
+              expiresIn: 900
+            }
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.startsWith("https://s3.mock.local/")) {
+        return new Response(null, { status: 200, headers: { ETag: "\"etag2\"" } });
+      }
+      if (url.endsWith("/media/uploads/up_123/parts/2")) {
+        return new Response(JSON.stringify({ data: { partNumber: 2, recordedParts: [1, 2] } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (url.endsWith("/media/uploads/up_123/complete")) {
+        return new Response(JSON.stringify({ data: fakeAsset }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const progressUpdates: string[] = [];
+    try {
+      const file = new File([new Uint8Array(6000000)], "direct_s3.mp4", { type: "video/mp4" });
+      const uploaded = await uploadMediaAsset("proj_s3_1", file, (msg) => progressUpdates.push(msg));
+      assert.strictEqual(uploaded.id, fakeAsset.id);
+      assert.deepStrictEqual(
+        calls.map((c) => `${c.method} ${c.url.split("?")[0]}`),
+        [
+          "POST /api/projects/proj_s3_1/media/uploads",
+          "POST /api/projects/proj_s3_1/media/uploads/up_123/parts/2/presign",
+          "PUT https://s3.mock.local/agentcut/projects/proj_s3_1/media/up_123.mp4",
+          "POST /api/projects/proj_s3_1/media/uploads/up_123/parts/2",
+          "POST /api/projects/proj_s3_1/media/uploads/up_123/complete"
+        ]
+      );
+      assert(progressUpdates.length >= 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  await test("executeEditingPlanNonBlocking applies 520 ops without blocking UI timer ticks", async () => {
+    const asset: MediaAsset = {
+      id: "asset_ui_bench",
+      projectId: "proj_ui_bench",
+      originalName: "ui_bench.mp4",
+      fileSize: 500000,
+      mimeType: "video/mp4",
+      duration: 2000,
+      width: 1920,
+      height: 1080,
+      frameRate: "30",
+      videoCodec: "h264",
+      audioCodec: "aac",
+      format: "mp4",
+      createdAt: new Date().toISOString()
+    };
+    let tl = createEmptyTimeline({ id: "tl_ui_bench", projectId: "proj_ui_bench" });
+    tl = addTrack(tl, { id: "tr_ui_v", name: "Video 1", type: "video", index: 0 });
+    tl = addClip(tl, { id: "clip_ui_root", assetId: asset.id, trackId: "tr_ui_v", sourceStart: 0, sourceEnd: 1500, timelineStart: 0 }, { assets: [asset] });
+
+    const ops = Array.from({ length: 520 }, (_, i) => ({
+      id: `ui_op_${i}`,
+      type: "split_clip" as const,
+      clipId: i === 0 ? "clip_ui_root" : `ui_split_${i}`,
+      description: `UI cut ${i}`,
+      timeRange: { timelineStart: 1 + i * 1.5 },
+      params: { newClipId: `ui_split_${i + 1}` }
+    }));
+
+    let ticks = 0;
+    const probe = setInterval(() => { ticks++; }, 2);
+    const res = await executeEditingPlanNonBlocking(
+      tl,
+      {
+        id: "plan_ui_520",
+        requestId: "req_ui_520",
+        projectId: "proj_ui_bench",
+        summary: "520 ops UI responsiveness",
+        operations: ops,
+        warnings: [],
+        assumptions: [],
+        status: "approved",
+        createdAt: new Date().toISOString()
+      },
+      { assets: [asset], chunkSize: 20 }
+    );
+    clearInterval(probe);
+
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.operationsApplied, 520);
+    assert.strictEqual(res.timeline.tracks[0].clips.length, 521);
+    assert(ticks > 0, `Expected non-blocking UI timer ticks during 520 ops (got ${ticks})`);
+  });
 
   console.log(`\n=== Verification Results: ${passed} passed, ${failed} failed ===`);
   process.exit(failed > 0 ? 1 : 0);

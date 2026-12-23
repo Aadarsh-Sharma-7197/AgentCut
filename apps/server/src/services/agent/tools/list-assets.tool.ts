@@ -17,6 +17,8 @@ export interface CompactAssetInfo {
   videoCodec?: string;
   audioCodec?: string;
   hasAudioStream?: boolean;
+  role?: string;
+  excludeFromExport?: boolean;
 }
 
 export interface ListAssetsOutput {
@@ -54,7 +56,9 @@ export const listProjectAssetsTool: AgentTool<ListAssetsInput, ListAssetsOutput>
       frameRate: a.frameRate,
       videoCodec: a.videoCodec,
       audioCodec: a.audioCodec || undefined,
-      hasAudioStream: Boolean(a.audioCodec)
+      hasAudioStream: Boolean(a.audioCodec),
+      ...(a.role ? { role: a.role } : {}),
+      ...(a.excludeFromExport ? { excludeFromExport: true } : {})
     }));
 
     return {

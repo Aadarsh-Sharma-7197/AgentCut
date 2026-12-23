@@ -14,7 +14,7 @@ interface Session { digest: string; owner: ObjectId; expires: Date }
 const accounts = () => getDB().collection<Account>("accounts");
 const sessions = () => getDB().collection<Session>("sessions");
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
-const sessionDigest = (header = "") => {
+export const sessionDigest = (header = "") => {
   const token = /(?:^|;\s*)agentcut_session=([a-f0-9]{64})(?:;|$)/.exec(header)?.[1];
   return token && digest(token);
 };

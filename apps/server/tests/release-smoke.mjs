@@ -1,0 +1,74 @@
+// Run only against the local disposable infrastructure described in docs/release-checks.md.
+import assert from "node:assert/strict";
+import {once} from "node:events";
+import {randomUUID} from "node:crypto";
+import {Queue, Worker} from "bullmq";
+const e=process.env;
+assert.equal(e.NODE_ENV,"production");
+assert.match(e.MONGODB_URI??"",/^mongodb:\/\/127\.0\.0\.1:\d+$/);
+assert.match(e.MONGODB_DB_NAME??"",/^agentcut_isolated_test$/);
+assert.match(e.S3_ENDPOINT??"",/^http:\/\/127\.0\.0\.1:\d+$/);
+assert.match(e.REDIS_URL??"",/^redis:\/\/127\.0\.0\.1:\d+$/);
+assert.equal(e.APP_ORIGIN,"https://studio.example.test");
+const app=(await import("../dist/index.js")).default;
+const db=await import("../dist/config/db.js");
+const redis=await import("../dist/config/redis.js");
+const storage=await import("../dist/services/object-storage.service.js");
+const auth=await import("../dist/routes/auth.routes.js");
+const {probeWorkerHardware,stopWorker}=await import("../dist/services/transcription-worker.service.js");
+const id="release-"+randomUUID();
+let server, queue, worker, connection, workerConnection;
+try{
+  await db.connectDB();
+  await auth.initAccounts();
+  server=app.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  const base="http://127.0.0.1:"+server.address().port;
+  const get=(path,cookie="")=>fetch(base+path,{headers:{cookie}});
+  assert.equal((await get("/health")).status,200);
+  assert.equal((await get("/studio")).status,200);
+  assert.equal((await get("/api/projects")).status,401);
+  const post=(path,body,cookie="",origin=e.APP_ORIGIN)=>fetch(base+path,{method:"POST",headers:{cookie,origin,"content-type":"application/json"},body:JSON.stringify(body)});
+  const account={name:"Release",email:id+"@example.invalid",password:randomUUID()};
+  assert.equal((await post("/api/auth/signup",account,"","https://other.example.test")).status,403);
+  const signup=await post("/api/auth/signup",account);
+  assert.equal(signup.status,201);
+  const raw=signup.headers.get("set-cookie");
+  for(const flag of ["Secure","HttpOnly","SameSite=Lax"])assert.ok(raw.includes(flag));
+  const cookie=raw.split(";")[0];
+  assert.equal((await get("/api/projects",cookie)).status,200);
+  assert.equal((await post("/api/auth/signout",{},cookie)).status,204);
+  assert.equal((await get("/api/projects",cookie)).status,401);
+  assert.equal((await post("/api/auth/signin",account)).status,200);
+  console.log("Production frontend, origin checks, signup, cookie flags, signout, revocation and login passed.");
+  const key="release-checks/"+id;
+  try{
+    await storage.putObjectBuffer(key,id,"text/plain");
+    const {stream}=await storage.getObjectStream(key);
+    let body="";
+    for await(const part of stream)body+=part;
+    assert.equal(body,id);
+  }finally{await storage.deleteObject(key);}
+  assert.equal(await storage.headObject(key),null);
+  connection=redis.createBullMQConnection();
+  workerConnection=redis.createBullMQConnection();
+  queue=new Queue(id,{connection});
+  worker=new Worker(id,async job=>job.data.value,{connection:workerConnection});
+  const result=once(worker,"completed",{signal:AbortSignal.timeout(15000)});
+  await queue.add("roundtrip",{value:id},{removeOnComplete:true});
+  assert.equal((await result)[1],id);
+  assert.equal((await get("/ready")).status,200);
+  console.log("Local object roundtrip, Redis/BullMQ worker and readiness passed.");
+  assert.ok(await probeWorkerHardware());
+  console.log("Local transcription worker responded.");
+}finally{
+  await stopWorker();
+  if(server)await new Promise(r=>server.close(r));
+  await worker?.close();
+  await queue?.obliterate();
+  await queue?.close();
+  connection?.disconnect();
+  workerConnection?.disconnect();
+  await redis.closeRedisConnections();
+  await db.closeDB();
+}

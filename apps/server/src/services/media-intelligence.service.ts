@@ -13,6 +13,13 @@ import { SilenceDetectionDocument } from "../models/silence-detection.model.js";
 import { TranscriptionDocument } from "../models/transcription.model.js";
 import { SceneDetectionDocument } from "../models/scene-detection.model.js";
 import { inspectVideo } from "../utils/ffprobe.js";
+import {
+  analysisAudioObjectKey,
+  analysisTranscriptObjectKey,
+  ensureLocalObject,
+  mediaObjectKey,
+  sceneFrameObjectKey
+} from "./object-storage.service.js";
 import type {
   AnalysisModalityStatus,
   UnifiedIntelligenceStatus,
@@ -199,6 +206,7 @@ export async function resolveAudioStreamInfo(
   // If audioCodec is undefined or missing, attempt in-memory probe fallback without mutating DB
   try {
     const mediaPath = resolveStoredFilePath(projectId, mediaDoc.storedFileName);
+    await ensureLocalObject(mediaDoc.s3Key ?? mediaObjectKey(projectId, mediaDoc.storedFileName), mediaPath);
     if (fs.existsSync(mediaPath)) {
       const probeResult = await inspectVideo(mediaPath);
       if (typeof probeResult.audioCodec === "string" && probeResult.audioCodec.trim().length > 0) {
@@ -269,6 +277,9 @@ export async function getMediaIntelligenceManifest(
   } else if (audioDoc) {
     if (audioDoc.status === "completed") {
       const audioPath = resolveAssetAnalysisAudioPath(projectId, assetId);
+      try {
+        await ensureLocalObject(analysisAudioObjectKey(projectId, assetId), audioPath);
+      } catch {}
       if (fs.existsSync(audioPath)) {
         audioStatus = "completed";
         audioHasArtifact = true;
@@ -324,6 +335,9 @@ export async function getMediaIntelligenceManifest(
   } else if (transcriptionDoc) {
     if (transcriptionDoc.status === "completed") {
       const transcriptPath = resolveAssetTranscriptPath(projectId, assetId);
+      try {
+        await ensureLocalObject(analysisTranscriptObjectKey(projectId, assetId), transcriptPath);
+      } catch {}
       if (fs.existsSync(transcriptPath)) {
         try {
           const raw = await fs.promises.readFile(transcriptPath, "utf-8");
@@ -378,6 +392,9 @@ export async function getMediaIntelligenceManifest(
       let allFramesValid = true;
       for (const scene of scenesList) {
         const framePath = resolveSceneFramePath(projectId, assetId, sceneAnalysisId, scene.id);
+        try {
+          await ensureLocalObject(sceneFrameObjectKey(projectId, assetId, sceneAnalysisId, scene.id), framePath);
+        } catch {}
         const valid = await checkFrameStructuralIntegrityCached(framePath, frameCache);
         if (!valid) {
           allFramesValid = false;
@@ -617,6 +634,9 @@ export async function getMediaIntelligenceTimeline(
 
   if (include.has("speech") && transcriptionDoc) {
     const transcriptPath = resolveAssetTranscriptPath(projectId, assetId);
+    try {
+      await ensureLocalObject(analysisTranscriptObjectKey(projectId, assetId), transcriptPath);
+    } catch {}
     if (fs.existsSync(transcriptPath)) {
       try {
         const raw = await fs.promises.readFile(transcriptPath, "utf-8");
@@ -751,6 +771,9 @@ export async function getMediaIntelligenceTimeline(
           sceneAnalysisId,
           matchingScene.id
         );
+        try {
+          await ensureLocalObject(sceneFrameObjectKey(projectId, assetId, sceneAnalysisId, matchingScene.id), framePath);
+        } catch {}
         const isFrameValid = await checkFrameStructuralIntegrityCached(framePath, frameCache);
 
         sceneData = {

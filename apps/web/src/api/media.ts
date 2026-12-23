@@ -1,4 +1,4 @@
-import type { MediaAsset, ApiResponse } from "@agentcut/shared";
+import type { MediaAsset, MediaAssetRole, ApiResponse } from "@agentcut/shared";
 
 export async function fetchMediaAssets(projectId: string): Promise<MediaAsset[]> {
   const res = await fetch(`/api/projects/${projectId}/media`);
@@ -11,65 +11,322 @@ export async function fetchMediaAssets(projectId: string): Promise<MediaAsset[]>
   return json.data || [];
 }
 
-const chunkBytes = 4 * 1024 * 1024;
-
-async function uploadRecording(projectId:string,file:File,report:(message:string)=>void):Promise<MediaAsset>{
-  const root = `/api/projects/${projectId}/media/uploads`;
-  const hashes:string[]=[];
-  const count=Math.ceil(file.size/chunkBytes);
-  for(let i=0;i<count;i++){
-    report(`Checking recording · ${Math.round(100*i/count)}%`);
-    const buffer=await file.slice(i*chunkBytes,(i+1)*chunkBytes).arrayBuffer();
-    const digest=await crypto.subtle.digest("SHA-256",buffer);
-    hashes.push(Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,"0")).join(""));
-  }
-  const session=await fetch(root,{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({name:file.name,size:file.size,mime:file.type,hashes})});
-  const state=await session.json();
-  if(!session.ok)throw Error(state.error || "Could not start upload.");
-  if(state.asset)return state.asset;
-  const received=new Set<number>(state.received);
-  for(let i=0;i<count;i++){
-    if(received.has(i))continue;
-    report(`Uploading · ${Math.floor(100*received.size/count)}%`);
-    const response=await fetch(`${root}/${state.id}/${i}`,{method:"PUT",headers:{"Content-Type":"application/octet-stream"},body:file.slice(i*chunkBytes,(i+1)*chunkBytes)});
-    if(!response.ok)throw Error("Upload interrupted. Reselect this file to resume.");
-    received.add(i);
-  }
-  report("Checking video…");
-  const response=await fetch(`${root}/${state.id}/finish`,{method:"POST"});
-  const result=await response.json();
-  if(!response.ok)throw Error(result.error || "Reselect this recording to finish the upload.");
-  return result.data;
+interface MultipartInitResponseData {
+  uploadId: string;
+  s3Key: string;
+  partBytes: number;
+  totalParts: number;
+  uploadedParts: number[];
+  completed: boolean;
+  asset?: MediaAsset;
 }
 
-export async function uploadMediaAsset(projectId:string,file:File,report:(message:string)=>void=()=>{}):Promise<MediaAsset>{
-  if(file.size>chunkBytes){
-    try{return await uploadRecording(projectId,file,report);}
-    catch(error){if(error instanceof TypeError)throw Error("Upload interrupted. Reselect this file to resume.");throw error;}
-  }
-  const formData = new FormData();
-  formData.append("file", file);
+interface PresignedPartData {
+  partNumber: number;
+  presignedUrl: string;
+  method: "PUT";
+  headers: Record<string, string>;
+  expiresIn: number;
+}
 
-  const res = await fetch(`/api/projects/${projectId}/media`, {
+export interface PersistedUploadManifest {
+  uploadId: string;
+  projectId: string;
+  name: string;
+  size: number;
+  lastModified: number;
+  role?: MediaAssetRole;
+  uploadedParts: number[];
+  totalParts: number;
+  updatedAt: string;
+}
+
+export interface UploadMediaOptions {
+  onProgress?: (message: string) => void;
+  signal?: AbortSignal;
+  role?: MediaAssetRole;
+  onSessionStarted?: (session: { uploadId: string; cancelRemote: () => Promise<void> }) => void;
+}
+
+export async function updateMediaAssetRoleApi(
+  projectId: string,
+  assetId: string,
+  role: MediaAssetRole
+): Promise<MediaAsset> {
+  const res = await fetch(`/api/projects/${projectId}/media/${assetId}/role`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ role })
+  });
+  const json: ApiResponse<MediaAsset> = await res.json();
+  if (!res.ok || !json.data) {
+    throw new Error(json.error || `Failed to update media role (HTTP ${res.status}).`);
+  }
+  return json.data;
+}
+
+const STORAGE_KEY_PREFIX = "agentcut:resumable-upload:";
+
+function manifestKey(projectId: string): string {
+  return `${STORAGE_KEY_PREFIX}${projectId}`;
+}
+
+export function getSavedResumableUpload(projectId: string): PersistedUploadManifest | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(manifestKey(projectId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedUploadManifest;
+    return parsed && parsed.projectId === projectId && parsed.uploadId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveResumableUpload(manifest: PersistedUploadManifest | null, projectId: string): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (!manifest) {
+      localStorage.removeItem(manifestKey(projectId));
+    } else {
+      localStorage.setItem(manifestKey(projectId), JSON.stringify(manifest));
+    }
+  } catch {}
+}
+
+export async function cancelRemoteUpload(projectId: string, uploadId: string): Promise<void> {
+  saveResumableUpload(null, projectId);
+  await fetch(`/api/projects/${projectId}/media/uploads/${encodeURIComponent(uploadId)}`, {
+    method: "DELETE"
+  }).catch(() => {});
+}
+
+async function putChunkToPresignedUrl(
+  presignedUrl: string,
+  chunk: Blob,
+  headers: Record<string, string>,
+  onBytes: (loaded: number) => void,
+  signal?: AbortSignal
+): Promise<string | undefined> {
+  if (signal?.aborted) {
+    throw new DOMException("Upload canceled", "AbortError");
+  }
+
+  if (typeof XMLHttpRequest === "undefined") {
+    const putRes = await fetch(presignedUrl, {
+      method: "PUT",
+      headers,
+      body: chunk,
+      signal
+    });
+    if (!putRes.ok) {
+      throw new Error(`S3 part upload failed (HTTP ${putRes.status}).`);
+    }
+    onBytes(chunk.size);
+    return putRes.headers.get("etag") ?? undefined;
+  }
+
+  return await new Promise<string | undefined>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", presignedUrl);
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() !== "content-length") {
+        xhr.setRequestHeader(k, v);
+      }
+    }
+
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {}
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        onBytes(event.loaded);
+      }
+    };
+
+    xhr.onload = () => {
+      signal?.removeEventListener("abort", onAbort);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onBytes(chunk.size);
+        resolve(xhr.getResponseHeader("ETag") ?? undefined);
+      } else {
+        reject(new Error(`Direct S3 upload part failed (HTTP ${xhr.status}).`));
+      }
+    };
+
+    xhr.onerror = () => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(new Error("Upload interrupted. Keep this file and click Retry or reselect to resume."));
+    };
+
+    xhr.onabort = () => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(new DOMException("Upload canceled.", "AbortError"));
+    };
+
+    xhr.send(chunk);
+  });
+}
+
+export async function uploadMediaAsset(
+  projectId: string,
+  file: File,
+  progressOrOptions: ((message: string) => void) | UploadMediaOptions = () => {}
+): Promise<MediaAsset> {
+  const opts: UploadMediaOptions =
+    typeof progressOrOptions === "function"
+      ? { onProgress: progressOrOptions }
+      : progressOrOptions;
+  const report = opts.onProgress ?? (() => {});
+  const signal = opts.signal;
+
+  const root = `/api/projects/${projectId}/media/uploads`;
+  const contentType = file.type || "application/octet-stream";
+  const fingerprint = `${file.name}:${file.size}:${file.lastModified || 0}`;
+
+  report("Checking resumable upload session…");
+  const initRes = await fetch(root, {
     method: "POST",
-    body: formData
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify({
+      name: file.name,
+      size: file.size,
+      mimeType: contentType,
+      ...(opts.role ? { role: opts.role } : {}),
+      fingerprint
+    })
   });
 
-  const json: ApiResponse<MediaAsset> = await res.json();
-
-  if (!res.ok) {
-    throw new Error(json.error || `Failed to upload video (HTTP ${res.status})`);
+  const initJson: ApiResponse<MultipartInitResponseData> = await initRes.json();
+  if (!initRes.ok || !initJson.data) {
+    throw new Error(initJson.error || `Failed to prepare S3 upload (HTTP ${initRes.status}).`);
   }
 
-  if (!json.data) {
-    throw new Error("Upload succeeded but no media asset was returned.");
+  const session = initJson.data;
+  if (session.completed && session.asset) {
+    saveResumableUpload(null, projectId);
+    report("Upload verified · 100%");
+    return session.asset;
   }
 
-  return json.data;
+  opts.onSessionStarted?.({
+    uploadId: session.uploadId,
+    cancelRemote: () => cancelRemoteUpload(projectId, session.uploadId)
+  });
+
+  const completedParts = new Set<number>(session.uploadedParts || []);
+  const persist = () => {
+    saveResumableUpload(
+      {
+        uploadId: session.uploadId,
+        projectId,
+        name: file.name,
+        size: file.size,
+        lastModified: file.lastModified || 0,
+        ...(opts.role ? { role: opts.role } : {}),
+        uploadedParts: Array.from(completedParts).sort((a, b) => a - b),
+        totalParts: session.totalParts,
+        updatedAt: new Date().toISOString()
+      },
+      projectId
+    );
+  };
+  persist();
+
+  let confirmedBytes = 0;
+  for (const pn of completedParts) {
+    const start = (pn - 1) * session.partBytes;
+    const end = Math.min(file.size, start + session.partBytes);
+    confirmedBytes += end - start;
+  }
+
+  for (let partNumber = 1; partNumber <= session.totalParts; partNumber++) {
+    if (signal?.aborted) {
+      throw new DOMException("Upload canceled.", "AbortError");
+    }
+    if (completedParts.has(partNumber)) continue;
+
+    const start = (partNumber - 1) * session.partBytes;
+    const end = Math.min(file.size, start + session.partBytes);
+    const chunk = file.slice(start, end);
+
+    let lastPartErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const partPresignRes = await fetch(`${root}/${session.uploadId}/parts/${partNumber}/presign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal,
+          body: JSON.stringify({})
+        });
+        const partPresignJson: ApiResponse<PresignedPartData> = await partPresignRes.json();
+        if (!partPresignRes.ok || !partPresignJson.data) {
+          throw new Error(partPresignJson.error || `Failed to get upload URL for part ${partNumber}.`);
+        }
+
+        const eTag = await putChunkToPresignedUrl(
+          partPresignJson.data.presignedUrl,
+          chunk,
+          partPresignJson.data.headers || {},
+          (inFlightBytes) => {
+            const pct = Math.min(
+              100,
+              Math.round(((confirmedBytes + inFlightBytes) / file.size) * 100)
+            );
+            report(
+              session.totalParts > 1
+                ? `Uploading part ${partNumber}/${session.totalParts} · ${pct}%`
+                : `Uploading to S3 · ${pct}%`
+            );
+          },
+          signal
+        );
+
+        await fetch(`${root}/${session.uploadId}/parts/${partNumber}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal,
+          body: JSON.stringify({ eTag, size: chunk.size })
+        }).catch(() => {});
+
+        completedParts.add(partNumber);
+        confirmedBytes += chunk.size;
+        persist();
+        lastPartErr = undefined;
+        break;
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") throw err;
+        lastPartErr = err;
+      }
+    }
+
+    if (lastPartErr) {
+      throw lastPartErr;
+    }
+  }
+
+  report("Finalizing S3 upload & inspecting metadata…");
+  const completeRes = await fetch(`${root}/${session.uploadId}/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify({})
+  });
+
+  const completeJson: ApiResponse<MediaAsset> = await completeRes.json();
+  if (!completeRes.ok || !completeJson.data) {
+    throw new Error(completeJson.error || `Failed to finalize S3 upload (HTTP ${completeRes.status}).`);
+  }
+
+  saveResumableUpload(null, projectId);
+  return completeJson.data;
 }
 
 export function getMediaStreamUrl(projectId: string, assetId: string): string {
   return `/api/projects/${projectId}/media/${assetId}/stream`;
 }
-

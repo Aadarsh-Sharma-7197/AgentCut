@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { MicLabelReview } from "./MicLabelReview";
-import { captionEntrance, captionLooks, defaultCaptionStyle, resolveCaption, type CaptionStyle, checkCaptionTiming, withCaptionEdit, type CaptionEdit, type TimelineSettings, type TranscriptData, type TranscriptSegment } from "@agentcut/shared";
+import { CAPTION_PRESETS, captionEntrance, captionLooks, defaultCaptionStyle, resolveCaption, type CaptionStyle, checkCaptionTiming, withCaptionEdit, type CaptionEdit, type TimelineSettings, type TranscriptData, type TranscriptSegment } from "@agentcut/shared";
 
 interface Props {
   projectId: string;
@@ -62,6 +62,24 @@ function CaptionAppearance({initial,locked,aligned,onApply,onPreview}: {
         onClick={()=>{const next:CaptionStyle={...style,look,entrance:look==="rise" || look==="pop" ? look : "none"};setStyle(next);onApply(next);onPreview(next);}}>
         <span className="look-sample" aria-hidden="true"><b>Aa</b></span><span>{labels[look]}</span>
       </button>)}
+    </div>
+    <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", marginTop: "6px" }} role="group" aria-label="Editorial caption presets">
+      {CAPTION_PRESETS.map((preset) => (
+        <button
+          key={preset.id}
+          type="button"
+          className="btn btn-secondary btn-sm"
+          style={{ fontSize: "0.72rem", padding: "3px 7px" }}
+          title={preset.description}
+          onClick={() => {
+            setStyle(preset.style);
+            onApply(preset.style);
+            onPreview(preset.style);
+          }}
+        >
+          {preset.label}
+        </button>
+      ))}
     </div>
     {style.look==="highlight" && !aligned && <p>This cue has line timing only. It will display as a static line.</p>}
     <details className="caption-tuning"><summary>Fine-tune appearance</summary>

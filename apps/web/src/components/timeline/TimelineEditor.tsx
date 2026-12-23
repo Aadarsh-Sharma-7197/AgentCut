@@ -1,3 +1,4 @@
+import {fetchMediaAssets} from "../../api/media";
 import { ToolPicker, type EditingTool } from "./ToolPicker";
 import { Button } from "../ui/controls";
 import { Download, PanelRight, X } from "lucide-react";
@@ -23,9 +24,29 @@ import {
   reorderTrack,
   deleteTrack,
   generateDefaultTrackName,
-  TimelineHistory
+  TimelineHistory,
+  addMotionItem,
+  updateMotionItem,
+  removeMotionItem,
+  MAX_MOTION_TEXT_LENGTH,
+  type MotionItem,
+  type UpdateMotionItemPatch,
+  projectSourceBeatsToTimeline,
+  snapTimeToVisibleBeats
 } from "@agentcut/shared";
 import { fetchProjectTimeline, saveProjectTimeline } from "../../api/timeline";
+import { fetchProjectShortsApi, generateShortsFromMasterApi, saveProjectShortApi, type ProjectShort } from "../../api/shorts";
+import {
+  createDraftApi,
+  getLatestDraftApi,
+  getDraftByIdApi,
+  startFirstCutApi,
+  getFirstCutJobApi,
+  getLatestFirstCutJobApi,
+  cancelFirstCutJobApi,
+  type FirstCutJobClientDTO
+} from "../../api/drafts";
+import type { CreativeDraft } from "@agentcut/shared";
 import { TimelineSaveQueue } from "../../utils/timelineSaveQueue";
 import {
   calculatePixelsPerSecond,
@@ -38,6 +59,7 @@ import {
   DEFAULT_ZOOM
 } from "../../utils/timelineCalculations";
 import { AudioMixer } from "./AudioMixer";
+import { BeatInspector, type BeatMapClientData } from "./BeatInspector";
 import { GenerateBroll } from "./GenerateBroll";
 import { CaptionEditor } from "./CaptionEditor";
 import { EffectLibrary } from "./EffectLibrary";
@@ -47,12 +69,16 @@ import { TimelineToolbar, type SaveStatus } from "./TimelineToolbar";
 import { TimelineRuler } from "./TimelineRuler";
 import { TimelineTrack } from "./TimelineTrack";
 import { TimelinePlayhead } from "./TimelinePlayhead";
+import { MotionLane } from "./MotionLane";
+import { MotionInspector } from "./MotionInspector";
 import { TimelineExportModal } from "./TimelineExportModal";
 import { AgentAssistantPanel } from "../agent/AgentAssistantPanel";
+import { DraftReviewStage } from "../agent/DraftReviewStage";
 import type { ApproveAgentRequestResponse } from "../../api/agent";
 import "./timeline.css";
 import { SourceAnalysis } from "../SourceAnalysis";
 import type { SourceRange } from "../SourceMoments";
+import { consumeInitialProjectBrief } from "../StudioComposer";
 
 interface TimelineEditorProps {
   projectId: string;
@@ -105,6 +131,11 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
   // Selection state (frontend-only, non-persisted)
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [selectedMotionId, setSelectedMotionId] = useState<string | null>(null);
+  const [motionDraft, setMotionDraft] = useState<MotionItem | null>(null);
+  const [beatMap, setBeatMap] = useState<BeatMapClientData | null>(null);
+  const [showBeatMarkers, setShowBeatMarkers] = useState<boolean>(true);
+  const [snapToBeats, setSnapToBeats] = useState<boolean>(true);
 
   // Drag-and-drop state (horizontal movement)
   const [dragState, setDragState] = useState<DragState | null>(null);
@@ -177,7 +208,26 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const toolsBody=useRef<HTMLDivElement>(null);
   useEffect(()=>{toolsBody.current?.scrollTo(0,0);},[sidePanel]);
   const [isAgentExecuting, setIsAgentExecuting] = useState<boolean>(false);
+  const [pendingInitialPrompt, setPendingInitialPrompt] = useState<string | undefined>(undefined);
+  const [activeDraft, setActiveDraft] = useState<(CreativeDraft & { stale?: boolean }) | null>(null);
+  const [showDraftStage, setShowDraftStage] = useState<boolean>(false);
+  const [firstCutJob, setFirstCutJob] = useState<FirstCutJobClientDTO | null>(null);
   const lastSynchronizedExecutionId = useRef<string | null>(null);
+  const [shorts, setShorts] = useState<ProjectShort[]>([]);
+  const [activeShortId, setActiveShortId] = useState<string | null>(null);
+  const [generatingShorts, setGeneratingShorts] = useState<boolean>(false);
+  const activeShortIdRef = useRef<string | null>(null);
+  const masterTimelineRef = useRef<Timeline | null>(null);
+  const historiesBySeqRef = useRef<Record<string, TimelineHistory>>({});
+
+  const getSequenceHistory = useCallback((seqKey: string, seedTimeline: Timeline) => {
+    if (!historiesBySeqRef.current[seqKey]) {
+      const h = new TimelineHistory({ maxHistory: 50 });
+      h.init(seedTimeline);
+      historiesBySeqRef.current[seqKey] = h;
+    }
+    return historiesBySeqRef.current[seqKey];
+  }, []);
 
   const updateHistoryFlags = useCallback(() => {
     if (historyRef.current) {
@@ -191,19 +241,29 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const handleInitializeTimeline = useCallback(
     async (assetsToUse: MediaAsset[]) => {
       if (!assetsToUse || assetsToUse.length === 0) return;
-      const primaryAsset = assetsToUse.find(a => !!a.videoCodec);
+      const primaryAsset =
+        assetsToUse.find(a => !!a.videoCodec && a.role !== "reference" && !a.excludeFromExport && a.role !== "cutaway") ??
+        assetsToUse.find(a => !!a.videoCodec && a.role !== "reference" && !a.excludeFromExport);
       if (!primaryAsset) return;
       setIsLoading(true);
       setError(null);
       hasAutoInitialized.current = true;
       try {
+        const seed = consumeInitialProjectBrief(projectId);
         const duration = primaryAsset.duration || 10;
+        const dims =
+          seed?.format === "9:16"
+            ? { width: 1080, height: 1920, cropXOffset: 0 }
+            : seed?.format === "1:1"
+              ? { width: 1080, height: 1080 }
+              : { width: primaryAsset.width || 1920, height: primaryAsset.height || 1080 };
         const baseTl = createEmptyTimeline({
           projectId,
           settings: {
             frameRate: 30,
-            width: primaryAsset.width || 1920,
-            height: primaryAsset.height || 1080
+            ...(seed?.format === "9:16" ? {cropXOffset:0} : {}),
+            width: dims.width,
+            height: dims.height
           }
         });
         const withTrack = addTrack(baseTl, { name: "Video 1", type: "video" });
@@ -217,10 +277,38 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         });
 
         const saved = await saveProjectTimeline(projectId, initialTimeline);
+        masterTimelineRef.current = saved;
         setTimeline(saved);
+        historyRef.current = getSequenceHistory("master", saved);
         historyRef.current.init(saved);
         updateHistoryFlags();
         saveQueueRef.current?.setLastSavedTimeline(saved);
+        if (seed?.brief) {
+          setIsAgentOpen(true);
+          setSidePanel("agent");
+          try {
+            const job = await startFirstCutApi(projectId, {
+              prompt: seed.brief,
+              clientRequestId: `firstcut-${projectId}-${seed.createdAt}`,
+              format: seed.format,
+              targetDurationSeconds: seed.targetDurationSeconds,
+              preferences: { autoStock: seed.autoStock, semanticReview: seed.semanticReview, syncBeatsWithMusic: Boolean(seed.syncBeatsWithMusic) }
+            });
+            setFirstCutJob(job);
+          } catch {
+            try {
+              const draft = await createDraftApi(projectId, {
+                prompt: seed.brief,
+                format: seed.format,
+                targetDurationSeconds: seed.targetDurationSeconds
+              });
+              setActiveDraft(draft);
+              setShowDraftStage(true);
+            } catch {
+              setPendingInitialPrompt(seed.brief);
+            }
+          }
+        }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : "Failed to initialize timeline.";
         setError(msg);
@@ -238,10 +326,27 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       if (saveQueueRef.current && saveQueueRef.current.isBusy()) {
         await saveQueueRef.current.waitForIdle();
       }
-      const data = await fetchProjectTimeline(projectId);
+      const [data, shortsRes, latestDraft, latestFirstCut] = await Promise.all([
+        fetchProjectTimeline(projectId),
+        fetchProjectShortsApi(projectId).catch(() => ({ shorts: [] as ProjectShort[], requested: 3 })),
+        getLatestDraftApi(projectId).catch(() => null),
+        getLatestFirstCutJobApi(projectId).catch(() => null)
+      ]);
+      activeShortIdRef.current = null;
+      setActiveShortId(null);
+      setShorts(shortsRes.shorts);
+      if (latestDraft && !(latestDraft as CreativeDraft & { approvedExecutionId?: string }).approvedExecutionId) {
+        setActiveDraft(latestDraft);
+      } else {
+        setActiveDraft(null);
+      }
+      setFirstCutJob(latestFirstCut);
+      masterTimelineRef.current = data;
       setTimeline(data);
       if (data) {
         hasAutoInitialized.current = true;
+        historiesBySeqRef.current = {};
+        historyRef.current = getSequenceHistory("master", data);
         historyRef.current.init(data);
         updateHistoryFlags();
         saveQueueRef.current?.setLastSavedTimeline(data);
@@ -263,6 +368,44 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       handleInitializeTimeline(mediaAssets);
     }
   }, [timeline, error, isLoading, mediaAssets, handleInitializeTimeline]);
+
+  // Bounded poll of active durable First-Cut Orchestration job with clean unmount cancellation
+  useEffect(() => {
+    if (!firstCutJob) return;
+    if (firstCutJob.stage === "ready_for_review" || firstCutJob.stage === "failed" || firstCutJob.stage === "canceled") {
+      return;
+    }
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const updated = await getFirstCutJobApi(projectId, firstCutJob.id);
+        if (!active) return;
+        if (updated.stage === "ready_for_review" && updated.draftId) {
+          const draft = await getDraftByIdApi(projectId, updated.draftId);
+          if (active && draft && updated.preferences?.autoStock) {
+            const refreshed = await fetchMediaAssets(projectId);
+            if (active) refreshed.filter(a=>a.role==="cutaway" && !mediaAssets.some(old=>old.id===a.id)).forEach(onGeneratedAsset);
+          }
+          if (active && draft) {
+            setActiveDraft(draft);
+            setShowDraftStage(true);
+          }
+        }
+        // Updating this dependency tears down the poll. Publish only after
+        // the ready draft and newly imported media have both arrived.
+        if (active) setFirstCutJob(updated);
+      } catch {
+        if (active) {
+          setNoticeMessage("First cut still pending. Retrying the project connection…");
+          setFirstCutJob({...firstCutJob});
+        }
+      }
+    }, 850);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [firstCutJob, projectId]);
 
   /**
    * Prepares the editor before an agent approval request is sent to the backend.
@@ -295,7 +438,15 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
           await saveQueueRef.current.waitForIdle();
         }
 
+        if (activeShortIdRef.current) {
+          activeShortIdRef.current = null;
+          setActiveShortId(null);
+          const masterBase = masterTimelineRef.current ?? committedTimeline;
+          historyRef.current = getSequenceHistory("master", masterBase);
+        }
+
         // 3. Synchronize saveQueue with confirmed authoritative timeline
+        masterTimelineRef.current = committedTimeline;
         saveQueueRef.current?.setLastSavedTimeline(committedTimeline);
 
         // 4. Synchronize undo/redo history as ONE external undoable step
@@ -379,22 +530,46 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   // Selection handlers
   const handleSelectClip = (clipId: string) => {
     setSelectedClipId(clipId);
+    setSelectedMotionId(null);
   };
+
+  const handleSelectMotion = useCallback((motionId: string | null) => {
+    setSelectedMotionId(motionId);
+    if (motionId) {
+      setSelectedClipId(null);
+      setSidePanel("graphics");
+      setIsAgentOpen(true);
+    }
+  }, []);
 
   const handleDeselect = () => {
     setSelectedClipId(null);
+    setSelectedMotionId(null);
   };
 
   // Initialize persistence queue
   useEffect(() => {
     saveQueueRef.current = new TimelineSaveQueue({
-      saveFn: (payload) => saveProjectTimeline(projectId, payload),
+      saveFn: async (payload) => {
+        const sid = activeShortIdRef.current;
+        if (sid) {
+          const saved = await saveProjectShortApi(projectId, sid, payload);
+          setShorts((prev) => prev.map((s) => (s.id === sid ? saved : s)));
+          return saved.timeline;
+        }
+        const saved = await saveProjectTimeline(projectId, payload);
+        masterTimelineRef.current = saved;
+        return saved;
+      },
       onSaveStart: () => {
         setSaveStatus("saving");
         setSaveError(null);
       },
       onSaveSuccess: (saved) => {
         setTimeline(saved);
+        if (!activeShortIdRef.current) {
+          masterTimelineRef.current = saved;
+        }
         setSaveStatus("saved");
         setTimeout(() => {
           setSaveStatus((prev) => (prev === "saved" ? "idle" : prev));
@@ -436,6 +611,60 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     [isAgentExecuting]
   );
 
+  const handleSwitchSequence = useCallback(
+    async (short: ProjectShort | null) => {
+      if (isAgentExecuting) return;
+      if (saveQueueRef.current && saveQueueRef.current.isBusy()) {
+        await saveQueueRef.current.waitForIdle();
+      }
+      if (!activeShortIdRef.current && timeline) {
+        masterTimelineRef.current = timeline;
+      } else if (activeShortIdRef.current && timeline) {
+        const currentSid = activeShortIdRef.current;
+        setShorts((prev) => prev.map((s) => (s.id === currentSid ? { ...s, timeline } : s)));
+      }
+      const nextId = short ? short.id : null;
+      activeShortIdRef.current = nextId;
+      setActiveShortId(nextId);
+
+      const targetTimeline = short
+        ? short.timeline
+        : (masterTimelineRef.current ?? (await fetchProjectTimeline(projectId)));
+      if (!targetTimeline) return;
+
+      historyRef.current = getSequenceHistory(nextId ?? "master", targetTimeline);
+      updateHistoryFlags();
+      saveQueueRef.current?.setLastSavedTimeline(targetTimeline);
+      setTimeline(targetTimeline);
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setSelectedClipId(null);
+      setNoticeMessage(null);
+    },
+    [getSequenceHistory, isAgentExecuting, projectId, timeline, updateHistoryFlags]
+  );
+
+  const handleGenerateMasterShorts = useCallback(async () => {
+    if (generatingShorts || isAgentExecuting || !timeline) return;
+    setGeneratingShorts(true);
+    try {
+      if (saveQueueRef.current && saveQueueRef.current.isBusy()) {
+        await saveQueueRef.current.waitForIdle();
+      }
+      const res = await generateShortsFromMasterApi(projectId, 3);
+      setShorts(res.shorts);
+      if (res.limitationReason) {
+        setNoticeMessage(res.limitationReason);
+      } else if (res.shorts.length > 0) {
+        setNoticeMessage(`Derived ${res.shorts.length} editable 9:16 Shorts from edited master.`);
+      }
+    } catch (err) {
+      setNoticeMessage(err instanceof Error ? err.message : "Could not generate Shorts from master.");
+    } finally {
+      setGeneratingShorts(false);
+    }
+  }, [generatingShorts, isAgentExecuting, projectId, timeline]);
+
   const handleUndo = useCallback(() => {
     if (isAgentExecuting) return;
     setIsPlaying(false);
@@ -449,6 +678,9 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         const exists = prev.tracks.some((t) => t.clips.some((c) => c.id === currentSelected));
         return exists ? currentSelected : null;
       });
+      setSelectedMotionId((curr) =>
+        curr && prev.settings.motionItems?.some((m) => m.id === curr) ? curr : null
+      );
       setNoticeMessage(null);
     }
   }, [isAgentExecuting, persistTimeline, updateHistoryFlags]);
@@ -466,6 +698,9 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         const exists = next.tracks.some((t) => t.clips.some((c) => c.id === currentSelected));
         return exists ? currentSelected : null;
       });
+      setSelectedMotionId((curr) =>
+        curr && next.settings.motionItems?.some((m) => m.id === curr) ? curr : null
+      );
       setNoticeMessage(null);
     }
   }, [isAgentExecuting, persistTimeline, updateHistoryFlags]);
@@ -701,6 +936,14 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         }
       }
 
+      if ((e.key === "d" || e.key === "D") && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+        if (selectedMotionId) {
+          e.preventDefault();
+          handleDuplicateMotion(selectedMotionId);
+        }
+        return;
+      }
+
       if (
         (e.key === "Delete" || e.key === "Backspace") &&
         !e.ctrlKey &&
@@ -710,6 +953,9 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         if (selectedClipId) {
           e.preventDefault();
           handleDeleteSelectedClip();
+        } else if (selectedMotionId) {
+          e.preventDefault();
+          handleRemoveMotion(selectedMotionId);
         }
       }
     };
@@ -721,6 +967,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     canSplit,
     handleSplitClip,
     selectedClipId,
+    selectedMotionId,
     handleDeleteSelectedClip,
     handleUndo,
     handleRedo,
@@ -835,11 +1082,15 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     const scrollDelta = currentScroll - dragState.startScrollLeft;
     const totalPixelDisplacement = deltaX + scrollDelta;
 
-    const newStart = calculateDraggedTimelineStart(
+    const rawNewStart = calculateDraggedTimelineStart(
       dragState.clip.timelineStart,
       totalPixelDisplacement,
       pps
     );
+    const beatSnap = snapToBeats && projectedBeats.length > 0
+      ? snapTimeToVisibleBeats(rawNewStart, projectedBeats, Math.min(0.14, 12 / Math.max(10, pps)))
+      : { snapped: false, time: rawNewStart };
+    const newStart = beatSnap.snapped ? beatSnap.time : rawNewStart;
 
     // Identify target track under cursor
     const elements = document.elementsFromPoint(e.clientX, e.clientY);
@@ -964,6 +1215,31 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     setDragState(null);
   };
 
+  const projectedBeats = useMemo(
+    () => (timeline && beatMap?.reliable && beatMap.beats.length > 0
+      ? projectSourceBeatsToTimeline(timeline, beatMap.assetId, beatMap.beats)
+      : []),
+    [timeline, beatMap]
+  );
+  const handleApplyApprovedBeatTimeline = useCallback(
+    (committedTimeline: Timeline, executionId: string, appliedCount: number) => {
+      try {
+        if (lastSynchronizedExecutionId.current === executionId) return;
+        setIsPlaying(false);
+        masterTimelineRef.current = committedTimeline;
+        saveQueueRef.current?.setLastSavedTimeline(committedTimeline);
+        historyRef.current.push(committedTimeline);
+        updateHistoryFlags();
+        setTimeline(committedTimeline);
+        lastSynchronizedExecutionId.current = executionId;
+        setNoticeMessage(`Applied ${appliedCount} beat-synced adjustment(s) (Rev ${committedTimeline.revision}). Undo anytime with Ctrl+Z.`);
+        setTimeout(() => setNoticeMessage(null), 3500);
+      } finally {
+        setIsAgentExecuting(false);
+      }
+    },
+    [updateHistoryFlags]
+  );
   const frameRate = timeline?.settings?.frameRate ?? 30;
   const selectedSource = mediaAssets.find(asset => asset.id === selectedAssetId);
   const captionSource=mediaAssets.find(a=>a.id===selectedClipInfo?.clip.assetId) ?? selectedSource;
@@ -986,10 +1262,133 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     }
   },[captionStop,currentTime,isPlaying]);
   useEffect(()=>{setTakePreview(undefined);},[timeline,sidePanel,isAgentOpen]);
-  const previewTimeline = useMemo(() => takePreview && sidePanel==="generate" ? takePreview : timeline && captionPreview && sidePanel==="captions" ? {...timeline,settings:{...timeline.settings,...captionPreview}}
-    : timeline && effectClip && compareClip ? setClipEffects(timeline,effectClip.id,{...neutralClipEffects,zoom:0,vignette:0,warmth:0,contrast:0,transition:"cut"})
-    : timeline && effectClip && effectDraft && (sidePanel === "effects" || sidePanel === "cut")
-    ? setClipEffects(timeline,effectClip.id,effectDraft) : timeline, [timeline,effectClip,effectDraft,sidePanel,captionPreview,compareClip,takePreview]);
+  useEffect(()=>{setMotionDraft(null);},[timeline,sidePanel,selectedMotionId]);
+  const previewTimeline = useMemo(() => {
+    const base = takePreview && sidePanel==="generate" ? takePreview : timeline && captionPreview && sidePanel==="captions" ? {...timeline,settings:{...timeline.settings,...captionPreview}}
+      : timeline && effectClip && compareClip ? setClipEffects(timeline,effectClip.id,{...neutralClipEffects,zoom:0,vignette:0,warmth:0,contrast:0,transition:"cut"})
+      : timeline && effectClip && effectDraft && (sidePanel === "effects" || sidePanel === "cut")
+      ? setClipEffects(timeline,effectClip.id,effectDraft) : timeline;
+    if (!base || !motionDraft) return base;
+    const list = base.settings.motionItems ?? [];
+    if (!list.some((m) => m.id === motionDraft.id)) return base;
+    return {
+      ...base,
+      settings: {
+        ...base.settings,
+        motionItems: list.map((m) => (m.id === motionDraft.id ? motionDraft : m))
+      }
+    };
+  }, [timeline,effectClip,effectDraft,sidePanel,captionPreview,compareClip,takePreview,motionDraft]);
+
+  function handleAddMotionCallout(startTime = currentTime) {
+    if (!timeline || isAgentExecuting) return;
+    try {
+      const seqDur = getTimelineDuration(timeline);
+      const maxEnd = seqDur > 0 ? seqDur : 12;
+      const duration = Math.min(2.4, Math.max(0.4, maxEnd));
+      const start = Math.max(0, Math.min(Math.max(0, maxEnd - duration), startTime));
+      const next = addMotionItem(timeline, {
+        start,
+        duration,
+        text: "Key idea callout"
+      });
+      const added = next.settings.motionItems?.[next.settings.motionItems.length - 1];
+      setIsPlaying(false);
+      historyRef.current.push(next);
+      updateHistoryFlags();
+      persistTimeline(next);
+      if (added) {
+        setSelectedClipId(null);
+        setSelectedMotionId(added.id);
+        setSidePanel("graphics");
+        setIsAgentOpen(true);
+        handleSeek(added.start + Math.min(0.4, added.duration * 0.25));
+      }
+      setNoticeMessage(null);
+    } catch (err: unknown) {
+      setNoticeMessage(err instanceof Error ? err.message : "Could not add callout.");
+      setTimeout(() => setNoticeMessage(null), 3500);
+    }
+  }
+
+  function handleCommitMotionTiming(motionId: string, start: number, duration: number) {
+    if (!timeline || isAgentExecuting) return;
+    try {
+      const next = updateMotionItem(timeline, motionId, { start, duration });
+      historyRef.current.push(next);
+      updateHistoryFlags();
+      persistTimeline(next);
+      setNoticeMessage(null);
+    } catch (err: unknown) {
+      setNoticeMessage(err instanceof Error ? err.message : "Could not adjust callout timing.");
+      setTimeout(() => setNoticeMessage(null), 3500);
+    }
+  }
+
+  function handleCommitMotionUpdate(motionId: string, patch: UpdateMotionItemPatch) {
+    if (!timeline || isAgentExecuting) return;
+    try {
+      const next = updateMotionItem(timeline, motionId, patch);
+      historyRef.current.push(next);
+      updateHistoryFlags();
+      persistTimeline(next);
+      setNoticeMessage(null);
+    } catch (err: unknown) {
+      setNoticeMessage(err instanceof Error ? err.message : "Could not update callout.");
+      setTimeout(() => setNoticeMessage(null), 3500);
+    }
+  }
+
+  function handleDuplicateMotion(motionId: string) {
+    if (!timeline || isAgentExecuting) return;
+    const item = timeline.settings.motionItems?.find((m) => m.id === motionId);
+    if (!item) return;
+    try {
+      const seqDur = getTimelineDuration(timeline);
+      const maxEnd = seqDur > 0 ? seqDur : 60;
+      const start = Math.max(0, Math.min(Math.max(0, maxEnd - item.duration), item.start + 0.35));
+      const baseText = item.text.slice(0, Math.max(1, MAX_MOTION_TEXT_LENGTH - 7)).trim();
+      const next = addMotionItem(timeline, {
+        kind: item.kind,
+        preset: item.preset,
+        start,
+        duration: item.duration,
+        text: baseText + " (copy)",
+        position: { ...item.position },
+        style: { ...item.style },
+        animation: { ...item.animation }
+      });
+      const added = next.settings.motionItems?.[next.settings.motionItems.length - 1];
+      setIsPlaying(false);
+      historyRef.current.push(next);
+      updateHistoryFlags();
+      persistTimeline(next);
+      if (added) {
+        setSelectedClipId(null);
+        setSelectedMotionId(added.id);
+      }
+    } catch (err: unknown) {
+      setNoticeMessage(err instanceof Error ? err.message : "Could not duplicate callout.");
+      setTimeout(() => setNoticeMessage(null), 3500);
+    }
+  }
+
+  function handleRemoveMotion(motionId: string) {
+    if (!timeline || isAgentExecuting) return;
+    try {
+      const next = removeMotionItem(timeline, motionId);
+      setIsPlaying(false);
+      historyRef.current.push(next);
+      updateHistoryFlags();
+      persistTimeline(next);
+      if (selectedMotionId === motionId) {
+        setSelectedMotionId(null);
+      }
+    } catch (err: unknown) {
+      setNoticeMessage(err instanceof Error ? err.message : "Could not remove callout.");
+      setTimeout(() => setNoticeMessage(null), 3500);
+    }
+  }
   function commitClipEffects(values:ClipEffects) {
     if (!timeline || !effectClip || isAgentExecuting) return;
     const next = setClipEffects(timeline,effectClip.id,values);
@@ -1091,7 +1490,23 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       return false;
     }
   }
-  return (
+  return activeDraft && showDraftStage && timeline ? (
+    <DraftReviewStage
+      projectId={projectId}
+      draft={activeDraft}
+      liveTimeline={timeline}
+      mediaAssets={mediaAssets}
+      onDraftUpdated={(d) => setActiveDraft(d)}
+      onBeforeApprove={handleBeforeApprove}
+      onApproveError={() => setIsAgentExecuting(false)}
+      onApproved={async (res) => {
+        await handleApplyAgentExecution(res);
+        setShowDraftStage(false);
+        setActiveDraft(null);
+      }}
+      onExitToTimeline={() => setShowDraftStage(false)}
+    />
+  ) : (
     <div className={`editing-desk ${isAgentOpen ? "" : "agent-collapsed"}`}>
       <aside className="source-bin" aria-label="Source media">
         <header className="dock-heading desk-tabs" aria-label="Source browser">
@@ -1112,14 +1527,32 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
           {!isLoadingMedia && !mediaAssets.length && <small>Your imported clips appear here.</small>}
           {visibleAssets.map(asset => <button key={asset.id} className="source-row" aria-pressed={asset.id === selectedAssetId} onClick={() => { lastSoughtAsset.current = asset.id; setSelectedClipId(null);onSelectAsset(asset); setIsAgentOpen(true); setSidePanel("source"); }}>
             <span className="source-frame" aria-hidden="true">▷</span>
-            <span><strong>{asset.originalName}</strong><small>{asset.videoCodec ? `${asset.width} × ${asset.height}` : "Audio"} · {formatTimeCode(asset.duration)}</small></span>
+            <span><strong>{asset.originalName}</strong><small>{asset.role === "reference" ? "Style reference (analysis only)" : asset.role === "soundtrack" ? "Soundtrack" : asset.role === "cutaway" ? "Cutaway" : asset.videoCodec ? `${asset.width} × ${asset.height}` : "Audio"} · {formatTimeCode(asset.duration)}</small></span>
           </button>)}
         </div>
         </>}
       </aside>
       <section className="monitor-dock" aria-label="Program monitor">
         <header className="dock-heading"><h2>Program monitor</h2>
-          <div><Button ref={sidebarToggle} variant="outline" size="sm" aria-controls="editing-sidebar" aria-expanded={isAgentOpen} onClick={() => isAgentOpen ? closeTools() : setIsAgentOpen(true)}><PanelRight size={14}/>{isAgentOpen ? "Hide sidebar" : "Show sidebar"}</Button>
+          <div>{firstCutJob && !["ready_for_review", "failed", "canceled"].includes(firstCutJob.stage) && (
+            <span role="status" style={{ fontSize: "0.75rem", color: "#fde68a", display: "inline-flex", alignItems: "center", gap: "0.4rem", marginRight: "0.4rem", flexWrap: "wrap" }}>
+              <span>First cut: {firstCutJob.stage==="planning_story" && firstCutJob.preferences?.autoStock ? "planning story and finding B-roll" : firstCutJob.stage.replace(/_/g, " ")} ({firstCutJob.progress}%)</span>
+              {firstCutJob.stepStatuses && firstCutJob.stepStatuses.length > 0 && (
+                <span style={{ fontSize: "0.68rem", color: "#cbd5e1", display: "inline-flex", gap: "0.3rem", flexWrap: "wrap" }}>
+                  {firstCutJob.stepStatuses.filter((s) => s.status !== "pending").slice(-3).map((s) => (
+                    <span key={s.key} title={s.detail || s.label}>
+                      [{s.status === "completed" ? "✓" : s.status === "warning" ? "!" : s.status === "failed" ? "✕" : s.status === "skipped" ? "–" : "…"} {s.label}]
+                    </span>
+                  ))}
+                </span>
+              )}
+              <button type="button" className="btn btn-secondary btn-sm" style={{ padding: "1px 6px", fontSize: "0.68rem" }} onClick={() => void cancelFirstCutJobApi(projectId, firstCutJob.id).then(setFirstCutJob).catch(() => {})}>Cancel</button>
+            </span>
+          )}{firstCutJob?.stage === "failed" && (
+            <span role="alert" style={{ fontSize: "0.74rem", color: "#fca5a5", marginRight: "0.4rem" }}>{firstCutJob.error || firstCutJob.detail}</span>
+          )}{firstCutJob?.baseRevisionChanged && (
+            <span role="status" style={{ fontSize: "0.72rem", color: "#fde68a", marginRight: "0.4rem" }}>Timeline edited during first-cut generation; review diff before approving.</span>
+          )}{activeDraft && timeline && <Button variant="outline" size="sm" onClick={() => setShowDraftStage(true)}>✦ Audition draft ({activeDraft.activeVariant})</Button>}<Button ref={sidebarToggle} variant="outline" size="sm" aria-controls="editing-sidebar" aria-expanded={isAgentOpen} onClick={() => isAgentOpen ? closeTools() : setIsAgentOpen(true)}><PanelRight size={14}/>{isAgentOpen ? "Hide sidebar" : "Show sidebar"}</Button>
           <Button size="sm" disabled={!timeline} onClick={() => setIsExportModalOpen(true)}><Download size={14}/>Export MP4</Button></div>
         </header>
         {timeline ? (<TimelinePreview
@@ -1132,6 +1565,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         onSeek={handleSeek}
         mediaAssets={mediaAssets}
         frameRate={frameRate}
+        selectedMotionId={selectedMotionId}
       />
 
 ) : <div className="empty-monitor"><span className="monitor-frame" aria-hidden="true">▷</span>
@@ -1145,16 +1579,40 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             <Button variant="ghost" size="icon" aria-label="Close editing sidebar" onClick={closeTools}><X size={15}/></Button>
           </header>
           <div ref={toolsBody} className="inspector-body" data-tool={sidePanel}>
-        {sidePanel==="generate" && (timeline ? <GenerateBroll key={projectId} assets={mediaAssets} projectId={projectId} start={currentTime} revision={timeline.revision ?? 1}
+        {sidePanel==="graphics" && (timeline ? <MotionInspector
+          timeline={timeline}
+          sequenceDuration={timelineDuration}
+          playhead={currentTime}
+          selectedMotionId={selectedMotionId}
+          locked={isAgentExecuting}
+          onSelect={(id) => {
+            setSelectedMotionId(id);
+            if (id) setSelectedClipId(null);
+          }}
+          onSeek={handleSeek}
+          onReplay={(item) => {
+            setMotionDraft(item);
+            handleSeek(Math.max(0, item.start - 0.1));
+            setCaptionStop(item.start + item.duration + 0.05);
+            setIsPlaying(true);
+          }}
+          onAddCallout={handleAddMotionCallout}
+          onDuplicate={handleDuplicateMotion}
+          onRemove={handleRemoveMotion}
+          onCommitUpdate={handleCommitMotionUpdate}
+          onDraftChange={setMotionDraft}
+        /> : <p className="source-inspector">Import footage to add motion graphics.</p>)}
+        {sidePanel==="generate" && (timeline ? <GenerateBroll timeline={timeline} key={projectId} assets={mediaAssets} projectId={projectId} start={currentTime} revision={timeline.revision ?? 1}
           available={findActiveVideoClipAtTime({...timeline,tracks:timeline.tracks.filter(t=>!t.role)},currentTime)?.timeRemainingInClip ?? 0}
           aspect={timeline.settings.width===timeline.settings.height && timeline.settings.width ? "1:1" : (timeline.settings.height ?? 1080)>(timeline.settings.width ?? 1920) ? "9:16":"16:9"}
-          locked={isAgentExecuting || saveStatus==="saving"} onAsset={onGeneratedAsset} onPlace={(asset,start,duration,preview)=>{
+          locked={isAgentExecuting || saveStatus==="saving"} onAsset={onGeneratedAsset} onPlace={(asset,start,duration,preview,replace)=>{
             const shot=findActiveVideoClipAtTime({...timeline,tracks:timeline.tracks.filter(t=>!t.role)},start);
             if(!shot)return "Place the playhead inside a video shot.";
             const end=Math.min(duration,asset.duration,shot.timeRemainingInClip);
             const id=crypto.randomUUID();
             try{
-              const next=addBrollOverlay(timeline,{id,assetId:asset.id,timelineStart:start,sourceStart:0,sourceEnd:end,name:asset.originalName},
+              const base=replace?deleteClip(timeline,replace,{assets:mediaAssets}):timeline;
+              const next=addBrollOverlay(base,{id,assetId:asset.id,timelineStart:start,sourceStart:0,sourceEnd:end,name:asset.originalName},
                 {assets:mediaAssets.some(a=>a.id===asset.id)?mediaAssets:[...mediaAssets,asset]});
               handleSeek(start);
               if(preview){setTakePreview(next);setCaptionStop(start+end);setIsPlaying(true);return "Previewing the cutaway over the original dialogue.";}
@@ -1163,9 +1621,27 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               return "Added to the B-roll track.";
             }catch(e){return e instanceof Error ? e.message : "Could not place this shot.";}
           }}/> : <p className="source-inspector">Add footage to create a sequence first.</p>)}
-        {sidePanel === "audio" && (timeline ? <AudioMixer key={JSON.stringify(timeline.settings.audioMix ?? null)} projectId={projectId}
-          timeline={timeline} assets={mediaAssets} locked={isAgentExecuting} onSave={audioMix=>updateSettings({audioMix})}/> :
-          <p className="source-inspector">Add video to start a sequence.</p>)}
+        {sidePanel === "audio" && (timeline ? <>
+          <AudioMixer key={JSON.stringify(timeline.settings.audioMix ?? null)} projectId={projectId}
+            timeline={timeline} assets={mediaAssets} locked={isAgentExecuting} onSave={audioMix=>updateSettings({audioMix})}/>
+          <BeatInspector
+            projectId={projectId}
+            timeline={timeline}
+            assets={mediaAssets}
+            locked={isAgentExecuting}
+            beatMap={beatMap}
+            showBeatMarkers={showBeatMarkers}
+            snapToBeats={snapToBeats}
+            projectedCount={projectedBeats.length}
+            onBeatMapLoaded={setBeatMap}
+            onToggleShowMarkers={setShowBeatMarkers}
+            onToggleSnapToBeats={setSnapToBeats}
+            onBeforeApplyBeatProposal={handleBeforeApprove}
+            onBeatApplyError={() => setIsAgentExecuting(false)}
+            onApplyBeatTimeline={handleApplyApprovedBeatTimeline}
+            onSeek={handleSeek}
+          />
+        </> : <p className="source-inspector">Add video to start a sequence.</p>)}
         {sidePanel === "source" && <section className="source-inspector" aria-label="Source tools">
           {selectedSource ? <>
             <header className="source-identity">
@@ -1194,7 +1670,24 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             {timeline && <button className="inspector-link" onClick={()=>setSidePanel("generate")}>Generate B-roll</button>}
             {timeline && <button className="inspector-link" onClick={()=>setSidePanel("captions")}>Caption studio <span aria-hidden="true">→</span></button>}
             <SourceAnalysis key={selectedSource.id} projectId={projectId} assetId={selectedSource.id}
-              canAppend={!!timeline && !isAgentExecuting} onAppend={appendSource} onRemoveTake={(start,end)=>{
+              canAppend={!!timeline && !isAgentExecuting} onAppend={appendSource}
+              onJump={(sourceTime) => {
+                if (!timeline) return;
+                const matching = timeline.tracks.flatMap((t) => t.clips).find(
+                  (c) => c.assetId === selectedSource.id && sourceTime >= c.sourceStart && sourceTime <= c.sourceEnd
+                );
+                if (matching) {
+                  handleSeek(matching.timelineStart + (sourceTime - matching.sourceStart));
+                }
+              }}
+              onApplyStyle={(stylePatch) => {
+                if (!timeline || isAgentExecuting) return;
+                updateSettings({
+                  floatingCaptions: true,
+                  captionStyle: { ...timeline.settings.captionStyle, ...stylePatch }
+                });
+              }}
+              onRemoveTake={(start,end)=>{
                 if(!timeline || isAgentExecuting)throw Error("Wait for the editor to finish.");
                 const next=removeSourceTake(timeline,selectedSource.id,start,end);
                 setIsPlaying(false);historyRef.current.push(next);updateHistoryFlags();persistTimeline(next);
@@ -1278,6 +1771,14 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               {Array.from(new Set([timeline.settings.width+"x"+timeline.settings.height,"1920x1080","1080x1920","1080x1080","1280x720"])).map(size=><option key={size} value={size}>{size.replace("x"," × ")}</option>)}
             </select></label>
 
+            {(timeline.settings.height??0)>(timeline.settings.width??0) && <label>Portrait framing
+              <select disabled={isAgentExecuting} value={timeline.settings.cropXOffset??"fit"} onChange={e=>updateSettings({cropXOffset:e.target.value==="fit"?undefined:Number(e.target.value)})}>
+                <option value="fit">Fit full source</option>
+                <option value="-0.25">Fill · left</option>
+                <option value="0">Fill · center</option>
+                <option value="0.25">Fill · right</option>
+              </select>
+            </label>}
             <p>{timeline.tracks.length} tracks · {editIndex.length} clips</p></> : <p>Import footage to set the sequence format.</p>}
           {timeline && <TimelineVersions timeline={timeline} disabled={isAgentExecuting || saveStatus==="saving" || !!saveQueueRef.current?.isBusy()} onBusy={setIsAgentExecuting}
             onRestore={saved=>{
@@ -1293,13 +1794,54 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             <button className="agent-toggle" onClick={handleDeselect}>Deselect clip</button></> : <p>Select a clip on the timeline or in the edit index to inspect it.</p>}
         </div>}
         <div hidden={sidePanel!=="agent"}><AgentAssistantPanel selection={{playhead:currentTime, revision:timeline?.revision ?? 1,
-          sourceId:captionSource?.id, captionSegmentId:captionSelection?.assetId===captionSource?.id ? captionSelection?.segmentId : undefined, clipId:selectedClipId ?? undefined, visibleSourceIds:visibleAssets.slice(0,32).map(asset=>asset.id)}} projectId={projectId} timeline={timeline} mediaAssets={mediaAssets}
+          sourceId:captionSource?.id, captionSegmentId:captionSelection?.assetId===captionSource?.id ? captionSelection?.segmentId : undefined, clipId:selectedClipId ?? undefined, selectedMotionId:selectedMotionId ?? undefined, visibleSourceIds:visibleAssets.slice(0,32).map(asset=>asset.id)}} projectId={projectId} timeline={timeline} mediaAssets={mediaAssets}
+          initialPrompt={pendingInitialPrompt} onInitialPromptConsumed={() => setPendingInitialPrompt(undefined)}
           onApplyExecution={handleApplyAgentExecution} onRefreshTimeline={loadTimeline} onBeforeApprove={handleBeforeApprove}
+          onSelectShort={(short) => { void handleSwitchSequence(short); }} onShortsChanged={setShorts}
           onExecutionStateChange={setIsAgentExecuting} onClose={closeTools} /></div>
           </div>
         </div>
       </aside>
       {timeline ? <div className="timeline-editor-wrapper sequence-dock">
+        <div className="sequence-switcher-bar" role="tablist" aria-label="Project sequences" style={{ display: "flex", alignItems: "center", gap: "0.4rem", padding: "0.35rem 0.75rem", borderBottom: "1px solid rgba(255,255,255,0.08)", flexWrap: "wrap", fontSize: "0.8rem" }}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!activeShortId}
+            className={`btn btn-sm ${!activeShortId ? "btn-primary" : "btn-secondary"}`}
+            disabled={isAgentExecuting}
+            onClick={() => void handleSwitchSequence(null)}
+          >
+            Master ({(() => {
+              const { width = 1920, height = 1080 } = masterTimelineRef.current?.settings ?? timeline.settings;
+              return width === height ? "1:1" : height > width ? "9:16" : "16:9";
+            })()})
+          </button>
+          {shorts.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              role="tab"
+              aria-selected={activeShortId === s.id}
+              className={`btn btn-sm ${activeShortId === s.id ? "btn-primary" : "btn-secondary"}`}
+              disabled={isAgentExecuting}
+              title={s.reason}
+              onClick={() => void handleSwitchSequence(s)}
+            >
+              Short #{s.index} (9:16)
+            </button>
+          ))}
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={generatingShorts || isAgentExecuting || Boolean(activeShortId)}
+            onClick={() => void handleGenerateMasterShorts()}
+            style={{ marginLeft: "auto" }}
+            title={activeShortId ? "Switch to Master to regenerate Shorts" : "Derive up to 3 editable portrait Shorts from edited master"}
+          >
+            {generatingShorts ? "Deriving Shorts…" : shorts.length ? "↻ Regenerate Shorts" : "＋ 3 Shorts from Master"}
+          </button>
+        </div>
         <TimelineToolbar
           frameRate={frameRate}
           zoom={zoom}
@@ -1352,6 +1894,8 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
           timelineDuration={timelineDuration}
           pps={pps}
           timelineWidth={timelineWidth}
+          visiblePixels={visiblePixels}
+          beatMarkers={showBeatMarkers ? projectedBeats : []}
           onSeek={handleSeek}
           onDeselect={handleDeselect}
         />
@@ -1393,6 +1937,27 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             </div>
           ) : (
             <>
+              <MotionLane
+                items={(previewTimeline ?? timeline).settings.motionItems ?? []}
+                pps={pps}
+                timelineWidth={timelineWidth}
+                timelineDuration={timelineDuration}
+                currentTime={currentTime}
+                snapPoints={[
+                  ...timeline.tracks.flatMap((t) =>
+                    t.clips.flatMap((c) => [c.timelineStart, c.timelineStart + (c.sourceEnd - c.sourceStart)])
+                  ),
+                  ...(snapToBeats ? projectedBeats.map((b) => b.timelineTime) : [])
+                ]}
+                visiblePixels={visiblePixels}
+                selectedMotionId={selectedMotionId}
+                locked={isAgentExecuting}
+                onSelect={handleSelectMotion}
+                onSeek={handleSeek}
+                onAddCallout={() => handleAddMotionCallout(currentTime)}
+                onDraftChange={setMotionDraft}
+                onCommitTiming={handleCommitMotionTiming}
+              />
               {timeline.tracks.map((track, trackIdx) => {
                 const isDropTarget = dragState?.hasMoved && dragState.targetTrackId === track.id;
                 return (
@@ -1444,12 +2009,20 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     </section>}
 
     {/* Export to MP4 Modal */}
-    {isExportModalOpen && <TimelineExportModal key={projectId}
-      projectId={projectId}
-      isOpen={isExportModalOpen}
-      onClose={() => setIsExportModalOpen(false)}
-      timeline={timeline}
-    />}
+    {isExportModalOpen && (() => {
+      const currentShort = shorts.find((s) => s.id === activeShortId);
+      return (
+        <TimelineExportModal
+          key={`${projectId}-${currentShort?.id ?? "master"}`}
+          projectId={projectId}
+          isOpen={isExportModalOpen}
+          onClose={() => setIsExportModalOpen(false)}
+          timeline={timeline}
+          shortId={currentShort?.id}
+          shortTitle={currentShort ? `Short #${currentShort.index}: ${currentShort.title}` : undefined}
+        />
+      );
+    })()}
   </div>
 );
 };

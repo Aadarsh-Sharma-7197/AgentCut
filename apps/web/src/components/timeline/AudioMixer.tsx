@@ -46,6 +46,10 @@ export function AudioMixer({projectId,timeline,assets,locked,onSave}:{
         value={draft[key]} onChange={e=>setDraft({...draft,[key]:Number(e.target.value)})}/></label>)}
     <label style={{display:"flex",alignItems:"center",gap:8}}><input style={{width:"auto"}} type="checkbox" checked={draft.duck}
       disabled={locked||loading} onChange={e=>setDraft({...draft,duck:e.target.checked})}/>Duck music under transcribed speech</label>
+    <label style={{display:"flex",alignItems:"center",gap:8}}><input style={{width:"auto"}} type="checkbox" checked={Boolean(draft.noiseReduction)}
+      disabled={locked||loading} onChange={e=>setDraft({...draft,noiseReduction:e.target.checked})}/>Clean dialogue noise (high-pass &amp; denoise)</label>
+    <label style={{display:"flex",alignItems:"center",gap:8}}><input style={{width:"auto"}} type="checkbox" checked={Boolean(draft.normalizeLoudness)}
+      disabled={locked||loading} onChange={e=>setDraft({...draft,normalizeLoudness:e.target.checked})}/>Normalize loudness (-16 LUFS, anti-clipping)</label>
     {error && <p role="alert">{error}</p>}
     <button disabled={locked||loading} onClick={apply}>{loading ? "Preparing mix…" : "Apply mix"}</button>
   </section>;

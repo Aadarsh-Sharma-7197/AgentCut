@@ -12,6 +12,7 @@ const API_PREFIX = typeof window !== "undefined" ? "" : "http://localhost:3000";
 export interface ApproveAgentRequestPayload {
   planHash: string;
   expectedTimelineRevision: number;
+  autoApproved?: boolean;
 }
 
 export interface ApproveAgentRequestResponse {

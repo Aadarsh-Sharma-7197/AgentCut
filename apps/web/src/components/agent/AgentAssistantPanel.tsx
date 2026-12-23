@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import type { AgentRequest, Timeline, EditorSelection, MediaAsset } from "@agentcut/shared";
+import { planRequiresExplicitReview, type AgentRequest, type Timeline, type EditorSelection, type MediaAsset } from "@agentcut/shared";
 import {
   createAgentRequestApi,
   getAgentRequestApi,
@@ -12,6 +12,8 @@ import {
 } from "../../api/agent";
 import { PlanReviewCard } from "./PlanReviewCard";
 import { ShortsReview } from "./ShortsReview";
+import type { ProjectShort } from "../../api/shorts";
+import { useProjectEvents } from "../../hooks/useProjectEvents";
 import "./agent.css";
 
 interface AgentAssistantPanelProps {
@@ -21,6 +23,10 @@ interface AgentAssistantPanelProps {
   selection: EditorSelection;
   onApplyExecution: (res: ApproveAgentRequestResponse) => Promise<void> | void;
   onRefreshTimeline: () => Promise<void> | void;
+  onSelectShort?: (short: ProjectShort) => void;
+  onShortsChanged?: (shorts: ProjectShort[]) => void;
+  initialPrompt?: string;
+  onInitialPromptConsumed?: () => void;
   onClose?: () => void;
   onBeforeApprove?: () => Promise<void>;
   onExecutionStateChange?: (isExecuting: boolean) => void;
@@ -33,6 +39,10 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
   selection,
   onApplyExecution,
   onRefreshTimeline,
+  onSelectShort,
+  onShortsChanged,
+  initialPrompt,
+  onInitialPromptConsumed,
   onClose,
   onBeforeApprove,
   onExecutionStateChange
@@ -86,6 +96,17 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
     pollAttemptsRef.current = 0;
   }, []);
 
+  const pollRef = useRef<(requestId: string) => Promise<void>>(async () => {});
+  const activeRequestIdRef = useRef<string | null>(null);
+  activeRequestIdRef.current = activeRequest?.id ?? null;
+
+  const { connected: wsConnected } = useProjectEvents(projectId, (event) => {
+    if (event.type === "agent:update" && activeRequestIdRef.current === event.requestId) {
+      clearPolling();
+      void pollRef.current(event.requestId);
+    }
+  });
+
   const pollRequestStatus = useCallback(
     async (requestId: string) => {
       if (!isMountedRef.current) return;
@@ -120,10 +141,10 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
           return;
         }
 
-        // Schedule next bounded poll
+        // Schedule next fallback poll (slow when WS push is connected, 1s fallback otherwise)
         pollTimeoutRef.current = setTimeout(() => {
           void pollRequestStatus(requestId);
-        }, POLL_INTERVAL_MS);
+        }, wsConnected ? 10000 : POLL_INTERVAL_MS);
       } catch (err) {
         if (!isMountedRef.current) return;
         // Network or server error during poll
@@ -134,25 +155,24 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
         } else {
           pollTimeoutRef.current = setTimeout(() => {
             void pollRequestStatus(requestId);
-          }, POLL_INTERVAL_MS);
+          }, wsConnected ? 10000 : POLL_INTERVAL_MS);
         }
       }
     },
-    [projectId, clearPolling, onExecutionStateChange]
+    [projectId, clearPolling, onExecutionStateChange, wsConnected]
   );
+
+  pollRef.current = pollRequestStatus;
 
   const pending = !!activeRequest && ["queued", "processing", "executing", "awaiting_approval"].includes(activeRequest.status);
   const busy = pending || isSubmitting || isApproving || !!shortsSource;
 
-  const handleCreateRequest = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanPrompt = prompt.trim();
-    if (!cleanPrompt || busy || !timeline) return;
+  const dispatchPrompt = useCallback(async (cleanPrompt: string) => {
+    if (!cleanPrompt || !timeline) return;
     if (/^(?:please\s+)?(?:make|create|generate|export)\s+(?:me\s+)?(?:3|three)\s+(?:youtube\s+)?shorts(?:\s+from\s+(?:this|the selected)\s+(?:clip|video|source|recording))?[.!]?$/i.test(cleanPrompt)) {
-      const videos=mediaAssets.filter(a=>a.width>0);
-      const source=videos.find(a=>a.id===selection.sourceId) ?? (videos.length===1?videos[0]:undefined);
-      if(!source){setErrorMessage("Select the source video in the media bin first.");return;}
-      setActiveRequest(null);setErrorMessage(null);setShortsSource(source);setPrompt("");return;
+      const videos=mediaAssets.filter(a=>a.width>0 && a.role !== "reference" && !a.excludeFromExport);
+      const source=videos.find(a=>a.id===selection.sourceId) ?? videos[0];
+      setActiveRequest(null);setErrorMessage(null);setShortsSource(source ?? null as unknown as MediaAsset);setPrompt("");return;
     }
 
     setIsSubmitting(true);
@@ -183,9 +203,23 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
     } finally {
       setIsSubmitting(false);
     }
+  }, [activeRequest, autoApply, clearPolling, mediaAssets, pollRequestStatus, projectId, selection, timeline]);
+
+  const handleCreateRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanPrompt = prompt.trim();
+    if (!cleanPrompt || busy || !timeline) return;
+    await dispatchPrompt(cleanPrompt);
   };
 
-  const handleApprove = useCallback(async () => {
+  useEffect(() => {
+    if (!initialPrompt || !timeline || busy) return;
+    const text = initialPrompt.trim();
+    onInitialPromptConsumed?.();
+    if (text) void dispatchPrompt(text);
+  }, [initialPrompt, timeline, busy, dispatchPrompt, onInitialPromptConsumed]);
+
+  const handleApprove = useCallback(async (isAutoApproved = false) => {
     if (!activeRequest || applying.current) return;
     const plan = activeRequest.editingPlan ?? activeRequest.approvalPlan?.editingPlan;
     if (!plan || !plan.planHash) {
@@ -205,7 +239,8 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
 
       const payload = {
         planHash: plan.planHash,
-        expectedTimelineRevision: plan.targetTimelineRevision ?? timeline?.revision ?? 1
+        expectedTimelineRevision: plan.targetTimelineRevision ?? timeline?.revision ?? 1,
+        ...(isAutoApproved === true ? { autoApproved: true } : {})
       };
 
       const res = await approveAgentRequestApi(projectId, activeRequest.id, payload);
@@ -213,6 +248,11 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
 
       // Authoritatively apply synchronized timeline and history
       await onApplyExecution(res);
+      if (res.request.status === "completed" && /\b(?:three|3)\s+(?:youtube\s+)?shorts\b/i.test(res.request.prompt)) {
+        const videos = mediaAssets.filter((a) => a.width > 0);
+        const src = videos.find((a) => a.id === selection.sourceId) ?? videos[0];
+        if (src) setShortsSource(src);
+      }
     } catch (err: unknown) {
       onExecutionStateChange?.(false);
       const apiErr = err as AgentApiError;
@@ -234,7 +274,14 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
     if (!activeRequest || activeRequest.id !== automaticRequest.current || activeRequest.status !== "awaiting_approval") return;
     automaticRequest.current = null;
     const plan = activeRequest.editingPlan ?? activeRequest.approvalPlan?.editingPlan;
-    if (plan?.planHash && !plan.warnings?.length && timeline && plan.targetTimelineRevision === (timeline.revision ?? 1)) void handleApprove();
+    if (plan?.planHash && !plan.warnings?.length && timeline && plan.targetTimelineRevision === (timeline.revision ?? 1)) {
+      const reviewCheck = planRequiresExplicitReview(plan.operations, timeline);
+      if (reviewCheck.required) {
+        setErrorMessage(`Explicit review required${reviewCheck.reason ? `: ${reviewCheck.reason}` : "."} Review the operations and click Approve to apply.`);
+        return;
+      }
+      void handleApprove(true);
+    }
   }, [activeRequest, timeline, handleApprove]);
 
   const handleReject = async () => {
@@ -301,8 +348,20 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
           <p>{request.status.replaceAll("_", " ")} · {new Date(request.createdAt).toLocaleString()}</p>
           {request.result?.summary || request.error || request.editingPlan?.summary}
         </details>)}</div>}
-      {shortsSource && <ShortsReview key={shortsSource.id} projectId={projectId} source={shortsSource} onClose={()=>setShortsSource(undefined)}/>}
-      {!activeRequest && !shortsSource && <div className="agent-welcome"><div className="agent-emblem" aria-hidden="true">✦</div>
+      {shortsSource !== undefined && (
+        <ShortsReview
+          key={shortsSource?.id || "master"}
+          projectId={projectId}
+          source={shortsSource || undefined}
+          onSelectShort={(short) => {
+            onSelectShort?.(short);
+            setShortsSource(undefined);
+          }}
+          onShortsChanged={onShortsChanged}
+          onClose={() => setShortsSource(undefined)}
+        />
+      )}
+      {!activeRequest && shortsSource === undefined && <div className="agent-welcome"><div className="agent-emblem" aria-hidden="true">✦</div>
         <h3>Direct the edit.</h3>
         <p>{timeline ? "Give the agent a change to make on this timeline." : "Import footage to start giving editing commands."}</p>
         {timeline && <div className="prompt-options">{["Trim the first two seconds", "Split the first clip at five seconds", "Create three Shorts"].map(example =>
@@ -379,7 +438,7 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
           timeline={timeline}
           mediaAssets={mediaAssets}
           isApproving={isApproving}
-          onApprove={handleApprove}
+          onApprove={() => { void handleApprove(false); }}
           onReject={handleReject}
           onRefreshTimeline={onRefreshTimeline}
         />
@@ -399,6 +458,20 @@ export const AgentAssistantPanel: React.FC<AgentAssistantPanelProps> = ({
               <span style={{ display: "block", fontSize: "0.75rem", color: "#226651", marginTop: "0.25rem" }}>
                 Committed Revision: {activeRequest.executionReceipt.committedTimelineRevision} • Execution ID: {activeRequest.executionReceipt.executionId.slice(0, 8)}
               </span>
+            )}
+            {/\b(?:three|3)\s+(?:youtube\s+)?shorts\b/i.test(activeRequest.prompt) && shortsSource === undefined && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ fontSize: "0.75rem", padding: "0.25rem 0.5rem", marginTop: "0.4rem" }}
+                onClick={() => {
+                  const videos = mediaAssets.filter((a) => a.width > 0);
+                  const src = videos.find((a) => a.id === selection.sourceId) ?? videos[0];
+                  setShortsSource((src ?? null) as unknown as MediaAsset);
+                }}
+              >
+                Review / generate 3 Shorts from edited master
+              </button>
             )}
           </div>
           <button

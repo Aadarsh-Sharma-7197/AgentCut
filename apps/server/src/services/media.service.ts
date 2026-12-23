@@ -1,7 +1,7 @@
 import { Collection, ObjectId } from "mongodb";
 import { getDB } from "../config/db.js";
 import { MediaAssetDocument, toMediaAssetDTO } from "../models/media.model.js";
-import type { MediaAsset } from "@agentcut/shared";
+import type { MediaAsset, MediaAssetRole } from "@agentcut/shared";
 
 const COLLECTION_NAME = "media_assets";
 
@@ -52,7 +52,7 @@ export async function getMediaAssetsByProject(projectId: string): Promise<MediaA
 export async function getMediaAssetById(
   projectId: string,
   assetId: string
-): Promise<{ asset: MediaAsset; storedFileName: string; mimeType: string; fileSize: number } | null> {
+): Promise<{ asset: MediaAsset; storedFileName: string; s3Key?: string; mimeType: string; fileSize: number } | null> {
   if (!ObjectId.isValid(assetId)) {
     return null;
   }
@@ -70,9 +70,32 @@ export async function getMediaAssetById(
   return {
     asset: toMediaAssetDTO(doc),
     storedFileName: doc.storedFileName,
+    s3Key: doc.s3Key,
     mimeType: doc.mimeType,
     fileSize: doc.fileSize
   };
+}
+
+export async function updateMediaAssetRole(
+  projectId: string,
+  assetId: string,
+  role: MediaAssetRole
+): Promise<MediaAsset | null> {
+  if (!ObjectId.isValid(assetId)) {
+    return null;
+  }
+  const collection = getCollection();
+  const updated = await collection.findOneAndUpdate(
+    { _id: new ObjectId(assetId), projectId },
+    {
+      $set: {
+        role,
+        excludeFromExport: role === "reference"
+      }
+    },
+    { returnDocument: "after" }
+  );
+  return updated ? toMediaAssetDTO(updated) : null;
 }
 
 /**

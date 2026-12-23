@@ -8,4 +8,7 @@ export * from "./operations.js";
 export * from "./history.js";
 export * from "./playback.js";
 export * from "./execution.js";
+export * from "./shorts.js";
+export * from "./motion.js";
+export * from "./beat-projection.js";
 

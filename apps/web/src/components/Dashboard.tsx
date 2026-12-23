@@ -1,6 +1,7 @@
 import React from "react";
 import type { Project } from "@agentcut/shared";
 import { ProjectCard } from "./ProjectCard";
+import { StudioComposer } from "./StudioComposer";
 import { ArrowUpDown, Clapperboard, Plus, Search } from "lucide-react";
 import { Button, Input } from "./ui/controls";
 
@@ -31,11 +32,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
     .sort((a,b)=>order==="name"?a.name.localeCompare(b.name):Date.parse(b.updatedAt)-Date.parse(a.updatedAt)),[projects,query,order]);
   return (
     <div>
-      <div className="studio-intro">
+      <StudioComposer
+        onProjectCreatedAndReady={onOpenProject}
+        onManualProjectClick={onNewProject}
+      />
+      <div className="studio-intro studio-library-head">
         <div>
-          <h1 className="section-title">Your projects</h1>
+          <h2 className="section-title" style={{ fontSize: "clamp(1.6rem,2.6vw,2.2rem)", marginBottom: 0 }}>Recent projects</h2>
         </div>
-        <Button onClick={onNewProject}><Plus size={17}/>New project</Button>
+        <Button variant="outline" onClick={onNewProject}><Plus size={17}/>New project</Button>
       </div>
       {projects.length>0 && <div className="library-toolbar">
         <label className="library-search"><Search size={16}/><Input type="search" aria-label="Search projects" placeholder="Search projects…" value={query} onChange={e=>setQuery(e.target.value)}/></label>

@@ -181,7 +181,7 @@ try {
   const vertical = path.join(directory,"short.mp4");
   writeFileSync(vertical,Buffer.from(await (await request(prefix+"/render/jobs/"+short.id+"/download")).arrayBuffer()));
   const probe = JSON.parse(execFileSync("ffprobe",["-v","error","-select_streams","v:0","-show_streams","-of","json",vertical]));
-  assert.deepEqual([probe.streams[0].width,probe.streams[0].height],[720,1280]);
+  assert.deepEqual([probe.streams[0].width,probe.streams[0].height],[1080,1920]);
   assert(Math.abs(Number(probe.streams[0].duration)-(end-start))<0.08);
   assert.deepEqual(await data(prefix+"/timeline"),savedBefore);
   for(let i=0;i<120;i++) {

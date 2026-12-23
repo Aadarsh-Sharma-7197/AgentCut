@@ -21,6 +21,12 @@ function getBadgeClass(rawType: string): string {
       return "op-badge-delete";
     case "remove_silence":
       return "op-badge-silence";
+    case "add_motion_item":
+      return "op-badge-split";
+    case "update_motion_item":
+      return "op-badge-trim";
+    case "remove_motion_item":
+      return "op-badge-delete";
     default:
       return "op-badge-unknown";
   }

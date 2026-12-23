@@ -11,6 +11,7 @@ import * as timelineService from "./timeline.service.js";
 import { getMediaAssetById } from "./media.service.js";
 import { validateServerRenderPlan } from "./render-plan.service.js";
 import { cancelActiveRender, isJobActive } from "./render-pipeline.service.js";
+import { enqueueRenderJob, publishProjectEvent } from "../queues/bullmq.service.js";
 
 const COLLECTION_NAME = "render_jobs";
 
@@ -45,17 +46,18 @@ export class RenderValidationError extends Error {
  */
 export async function createRenderJob(
   projectId: string,
-  input?: CreateRenderJobDTO
+  input?: CreateRenderJobDTO,
+  overrideTimeline?: import("@agentcut/shared").Timeline
 ): Promise<RenderJob> {
-  // 1. Retrieve the saved timeline for the project
-  const timeline = await timelineService.getTimelineByProject(projectId);
+  // 1. Retrieve the saved timeline (or explicit edited Short timeline) for the project
+  const timeline = overrideTimeline ?? (await timelineService.getTimelineByProject(projectId));
   if (!timeline) {
     throw new Error("No timeline found for this project. Save a timeline before requesting a render.");
   }
 
   // 2. Generate structured render plan
   let sequence = timeline;
-  if (input?.sourceExcerpt !== undefined) {
+  if (!overrideTimeline && input?.sourceExcerpt !== undefined) {
     const range = input.sourceExcerpt;
     if (!range || typeof range.assetId !== "string" || !Number.isFinite(range.start) || !Number.isFinite(range.end)
         || range.start < 0 || range.end <= range.start || range.end-range.start > 45.001) {
@@ -65,7 +67,7 @@ export async function createRenderJob(
     if (!source?.asset.width || range.end > source.asset.duration + 0.001 || range.start >= source.asset.duration) {
       throw new RenderValidationError("This excerpt is outside the project video.",[]);
     }
-    sequence = createEmptyTimeline({projectId,id:timeline.id,settings:{width:720,height:1280,frameRate:timeline.settings.frameRate}});
+    sequence = createEmptyTimeline({projectId,id:timeline.id,settings:{width:1080,height:1920,frameRate:timeline.settings.frameRate}});
     sequence = addTrack(sequence,{id:"excerpt",type:"video",name:"Source excerpt"});
     sequence = addClip(sequence,{trackId:"excerpt",assetId:range.assetId,timelineStart:0,sourceStart:range.start,
       sourceEnd:Math.min(source.asset.duration,range.end),name:source.asset.originalName});
@@ -104,6 +106,14 @@ export async function createRenderJob(
   };
 
   await collection.insertOne(doc, { ignoreUndefined: true });
+  await enqueueRenderJob(jobId, projectId);
+  await publishProjectEvent({
+    type: "render:update",
+    projectId,
+    jobId,
+    status: "queued",
+    progress: 0
+  });
   const dto = toRenderJobDTO(doc);
 
   return dto;
@@ -198,7 +208,17 @@ export async function updateRenderJobStatus(
     return getRenderJobRawById(jobId).then((doc) => (doc ? toRenderJobDTO(doc) : null));
   }
 
-  return toRenderJobDTO(result);
+  const dto = toRenderJobDTO(result);
+  await publishProjectEvent({
+    type: "render:update",
+    projectId: dto.projectId,
+    jobId: dto.id,
+    status: dto.status,
+    progress: dto.progress,
+    error: dto.error
+  });
+
+  return dto;
 }
 
 /**

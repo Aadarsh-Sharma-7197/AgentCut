@@ -7,6 +7,13 @@ import {
   resolveAssetTranscriptTempPath
 } from "../config/storage.js";
 import {
+  analysisAudioObjectKey,
+  analysisTranscriptObjectKey,
+  ensureLocalObject,
+  putObjectFromFile
+} from "./object-storage.service.js";
+import { publishProjectEvent } from "../queues/events.js";
+import {
   TranscriptionDocument,
   toTranscriptionDTO
 } from "../models/transcription.model.js";
@@ -254,8 +261,11 @@ async function runTranscription(
     );
   }
 
-  // 4. Verify physical audio.wav exists on disk
+  // 4. Ensure physical audio.wav exists locally (hydrated from S3)
   const audioWavPath = resolveAssetAnalysisAudioPath(projectId, assetId);
+  try {
+    await ensureLocalObject(analysisAudioObjectKey(projectId, assetId), audioWavPath);
+  } catch {}
   if (!fs.existsSync(audioWavPath)) {
     throw new Error(
       "Audio extraction artifact (audio.wav) was not found on disk. Please extract audio before requesting transcription."
@@ -285,6 +295,9 @@ async function runTranscription(
     existingLang === targetLang
   ) {
     const finalTranscriptPath = resolveAssetTranscriptPath(projectId, assetId);
+    try {
+      await ensureLocalObject(analysisTranscriptObjectKey(projectId, assetId), finalTranscriptPath);
+    } catch {}
     if (fs.existsSync(finalTranscriptPath)) {
       return toTranscriptionDTO(existingDoc);
     }
@@ -348,6 +361,11 @@ async function runTranscription(
         { projectId, assetId },
         { $set: { status: "processing", updatedAt: new Date() } }
       );
+      void publishProjectEvent({ type: "analysis:update", projectId, assetId, modality: "transcription", status: "processing" });
+
+      if (activeJob.canceled) {
+        throw new Error("Transcription was canceled by user.");
+      }
 
       // Execute worker transcription
       const workerRes: WorkerTranscribeResult = await executeWorkerTranscription({
@@ -380,9 +398,14 @@ async function runTranscription(
 
       const validatedTranscript = validateTranscriptData(rawTranscript, audioDuration);
 
-      // Atomic write: write to temp file then rename
+      // Atomic write: write to temp file, rename, and upload to S3
       fs.writeFileSync(tempTranscriptPath, JSON.stringify(validatedTranscript, null, 2), "utf-8");
       fs.renameSync(tempTranscriptPath, finalTranscriptPath);
+      await putObjectFromFile(
+        analysisTranscriptObjectKey(projectId, assetId),
+        finalTranscriptPath,
+        "application/json"
+      );
 
       const completedAt = new Date();
       const updatedDoc = await col.findOneAndUpdate(
@@ -418,6 +441,7 @@ async function runTranscription(
         );
       }
 
+      void publishProjectEvent({ type: "analysis:update", projectId, assetId, modality: "transcription", status: "completed" });
       return toTranscriptionDTO(updatedDoc);
     } catch (err: unknown) {
       const errorMsg = err instanceof Error ? err.message : "Transcription failed.";
@@ -440,6 +464,7 @@ async function runTranscription(
           }
         }
       );
+      void publishProjectEvent({ type: "analysis:update", projectId, assetId, modality: "transcription", status: failStatus, error: errorMsg });
 
       throw new Error(errorMsg);
     } finally {
@@ -492,6 +517,9 @@ export async function getTranscriptionWithTranscript(
   if (meta.status === "completed") {
     try {
       const transcriptPath = resolveAssetTranscriptPath(projectId, assetId);
+      try {
+        await ensureLocalObject(analysisTranscriptObjectKey(projectId, assetId), transcriptPath);
+      } catch {}
       if (fs.existsSync(transcriptPath)) {
         const rawContent = fs.readFileSync(transcriptPath, "utf-8");
         transcript = JSON.parse(rawContent);

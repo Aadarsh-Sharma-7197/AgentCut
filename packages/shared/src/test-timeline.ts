@@ -1,5 +1,7 @@
 import {
   createEmptyTimeline,
+  executeEditingPlan,
+  executeEditingPlanNonBlocking,
   addTrack,
   addClip,
   removeClip,
@@ -29,6 +31,26 @@ import {
   findActiveVideoClipAtTime,
   findNextVideoClipAfterTime,
   getTimelinePlaybackSnapshot,
+  addMotionItem,
+  updateMotionItem,
+  moveMotionItem,
+  trimMotionItem,
+  removeMotionItem,
+  evaluateMotionItem,
+  validateMotionItem,
+  projectSourceBeatsToTimeline,
+  snapTimeToVisibleBeats,
+  segmentCaptionPhrases,
+  CAPTION_PRESETS,
+  validStylePatch,
+  createRenderPlanFromTimeline,
+  validateRenderPlan,
+  deriveShortsFromEditedTimeline,
+  planRequiresExplicitReview,
+  motionOverlapsCaptionBand,
+  resolveCollisionFreeMotionY,
+  SUPPORTED_MOTION_PRESETS,
+  getMotionPresetMeta,
   type Timeline,
   type MediaAsset
 } from "./index.js";
@@ -36,7 +58,7 @@ import { runRenderTests } from "./test-render.js";
 import { runAgentTests } from "./test-agent.js";
 import { runExecutionEngineTests } from "./test-execution.js";
 
-function runTimelineTests() {
+async function runTimelineTests() {
   console.log("=== AgentCut Timeline Data Model Test Suite ===");
   let passed = 0;
   let failed = 0;
@@ -1402,15 +1424,512 @@ function runTimelineTests() {
   passed += execRes.passed;
   failed += execRes.failed;
 
+  // [Test 23] 500+ Timeline Operations Non-Blocking Execution Benchmark
+  console.log("\n--- 23. 500+ Timeline Operations Non-Blocking Benchmark ---");
+  let benchTl = createEmptyTimeline({ id: "tl_bench", projectId: "proj_bench" });
+  const benchAsset: MediaAsset = {
+    id: "asset_bench_1",
+    projectId: "proj_bench",
+    originalName: "bench_long.mp4",
+    fileSize: 10_000_000,
+    mimeType: "video/mp4",
+    duration: 3600,
+    width: 1920,
+    height: 1080,
+    frameRate: "30",
+    videoCodec: "h264",
+    audioCodec: "aac",
+    format: "mp4",
+    createdAt: new Date().toISOString()
+  };
+  benchTl = addTrack(benchTl, { id: "tr_bench_v1", name: "Video 1", type: "video", index: 0 });
+  benchTl = addClip(
+    benchTl,
+    { id: "clip_bench_root", assetId: benchAsset.id, trackId: "tr_bench_v1", sourceStart: 0, sourceEnd: 3000, timelineStart: 0 },
+    { assets: [benchAsset] }
+  );
+
+  let nextClipId = 1;
+  const ops550 = Array.from({ length: 550 }, (_, idx) => {
+    const splitTime = 1 + idx * 2;
+    const prevClip = idx === 0 ? "clip_bench_root" : `bench_split_${idx}`;
+    return {
+      id: `op_bench_${idx}`,
+      type: "split_clip" as const,
+      clipId: prevClip,
+      description: `Split at ${splitTime}s`,
+      timeRange: { timelineStart: splitTime },
+      params: { newClipId: `bench_split_${idx + 1}` }
+    };
+  });
+
+  let intervalTicks = 0;
+  let lastTick = performance.now();
+  let maxGapMs = 0;
+  const probeTimer = setInterval(() => {
+    const now = performance.now();
+    maxGapMs = Math.max(maxGapMs, now - lastTick);
+    lastTick = now;
+    intervalTicks++;
+  }, 5);
+
+  const progressReports: number[] = [];
+  const startBench = performance.now();
+  const benchResult = await executeEditingPlanNonBlocking(
+    benchTl,
+    {
+      id: "plan_bench_550",
+      requestId: "req_bench_550",
+      projectId: "proj_bench",
+      summary: "550-operation sequential cut benchmark",
+      operations: ops550,
+      warnings: [],
+      assumptions: [],
+      status: "approved",
+      createdAt: new Date().toISOString()
+    },
+    {
+      assets: [benchAsset],
+      chunkSize: 25,
+      idGenerator: () => `det_${nextClipId++}`,
+      onProgress: (applied) => progressReports.push(applied)
+    }
+  );
+  const elapsedMs = performance.now() - startBench;
+  clearInterval(probeTimer);
+
+  assert(benchResult.success === true, "550 sequential timeline operations succeed");
+  assert(
+    benchResult.operationsApplied === 550,
+    "All 550 sequential operations applied",
+    `applied=${benchResult.operationsApplied}`
+  );
+  assert(
+    benchResult.timeline.tracks[0].clips.length === 551,
+    "550 sequential splits produce 551 contiguous clips",
+    `count=${benchResult.timeline.tracks[0].clips.length}`
+  );
+  assert(
+    progressReports.length >= 20 && progressReports[progressReports.length - 1] === 550,
+    "Non-blocking executor emits chunked progress callbacks"
+  );
+  assert(
+    intervalTicks > 0 && maxGapMs < 250,
+    `Event loop remained responsive during 550 operations (${Math.round(elapsedMs)}ms total, maxGap=${Math.round(maxGapMs)}ms, ticks=${intervalTicks})`
+  );
+  assert(benchTl.tracks[0].clips.length === 1, "Original 550-op benchmark input timeline remained completely unchanged");
+
+  // Also ensure failure near the end (op #520) aborts cleanly and returns untouched original timeline
+  const failingOps = [...ops550.slice(0, 520), {
+    id: "op_fail_520",
+    type: "split_clip" as const,
+    clipId: "non_existent_clip",
+    description: "Invalid tail split",
+    timeRange: { timelineStart: 10 },
+    params: {}
+  }];
+  const fail520Result = await executeEditingPlanNonBlocking(
+    benchTl,
+    {
+      id: "plan_bench_fail",
+      requestId: "req_bench_fail",
+      projectId: "proj_bench",
+      summary: "Fail at op 520",
+      operations: failingOps,
+      warnings: [],
+      assumptions: [],
+      status: "approved",
+      createdAt: new Date().toISOString()
+    },
+    { assets: [benchAsset], chunkSize: 25 }
+  );
+  assert(fail520Result.success === false, "Failure at op 520 aborts cleanly");
+  assert(fail520Result.failedOperationIndex === 520, "Failure reports exact failing operation index 520");
+  assert(fail520Result.timeline === benchTl, "Failure preserves original timeline reference untouched");
+
+  console.log("\n[Motion Graphics & History Deep-Clone Suite]");
+  {
+    let mTl = createEmptyTimeline({ projectId: "proj_motion", id: "tl_motion", width: 1080, height: 1920 });
+    mTl = addTrack(mTl, { id: "tr_m_v", name: "Main", type: "video" });
+    mTl = addClip(mTl, { id: "mc_1", assetId: "asset_m1", trackId: "tr_m_v", sourceStart: 0, sourceEnd: 12, timelineStart: 0 });
+
+    const withCallout = addMotionItem(mTl, {
+      id: "mot_1",
+      start: 2.0,
+      duration: 3.0,
+      text: "  Three <b>Verified</b> Cuts  "
+    });
+    assert((withCallout.settings.motionItems?.length ?? 0) === 1, "addMotionItem adds callout to timeline settings");
+    assert(withCallout.settings.motionItems![0].text === "Three Verified Cuts", "addMotionItem strips markup and normalizes whitespace");
+    assert(mTl.settings.motionItems === undefined, "addMotionItem leaves input timeline unmodified");
+
+    // History deep-clone and equivalence checks
+    const hist = new TimelineHistory({ initialTimeline: withCallout });
+    const updatedCallout = updateMotionItem(withCallout, "mot_1", {
+      text: "Updated Title",
+      style: { accentColor: "#38bdf8" }
+    });
+    const movedCallout = moveMotionItem(updatedCallout, "mot_1", 3.5);
+    const trimmedCallout = trimMotionItem(movedCallout, "mot_1", { duration: 4.0 });
+    assert(trimmedCallout.settings.motionItems![0].start === 3.5 && trimmedCallout.settings.motionItems![0].duration === 4.0, "moveMotionItem & trimMotionItem update start/duration cleanly");
+
+    hist.push(trimmedCallout);
+    assert(hist.canUndo(), "History records motion edit");
+    const undone = hist.undo();
+    assert(undone?.settings.motionItems?.[0].text === "Three Verified Cuts" && undone.settings.motionItems[0].start === 2.0, "History undo restores exact prior motion item state without shared object mutation");
+
+    // cropXOffset equivalence check
+    const panChanged: Timeline = {
+      ...withCallout,
+      settings: { ...withCallout.settings, cropXOffset: 0.45 }
+    };
+    assert(!areTimelinesEquivalent(withCallout, panChanged), "areTimelinesEquivalent detects cropXOffset change");
+
+    // Deep-clone check: mutating returned clone must not mutate source
+    const cloned = cloneTimeline(withCallout);
+    cloned.settings.motionItems![0].text = "Mutated In Place";
+    cloned.settings.motionItems![0].style.accentColor = "#000000";
+    assert(withCallout.settings.motionItems![0].text === "Three Verified Cuts", "cloneTimeline deeply clones motionItems");
+
+    // Animation evaluator determinism
+    const item = withCallout.settings.motionItems![0];
+    const evalBefore = evaluateMotionItem(item, 1.95, { width: 1080, height: 1920 });
+    const evalEnter = evaluateMotionItem(item, 2.05, { width: 1080, height: 1920 });
+    const evalHold = evaluateMotionItem(item, 3.2, { width: 1080, height: 1920 });
+    const evalExit = evaluateMotionItem(item, 4.92, { width: 1080, height: 1920 });
+    const evalAfter = evaluateMotionItem(item, 5.0, { width: 1080, height: 1920 });
+    assert(!evalBefore.visible && evalBefore.opacity === 0, "evaluateMotionItem hides callout before start");
+    assert(evalEnter.visible && evalEnter.opacity > 0 && evalEnter.opacity < 1 && evalEnter.translateXPx > 0, "evaluateMotionItem slides & fades in during enterMs");
+    assert(evalHold.visible && evalHold.opacity === 1 && evalHold.translateXPx === 0, "evaluateMotionItem holds steady at opacity=1 mid-window");
+    assert(evalExit.visible && evalExit.opacity > 0 && evalExit.opacity < 1 && evalExit.translateXPx < 0, "evaluateMotionItem eases out at end of window");
+    assert(!evalAfter.visible && evalAfter.opacity === 0, "evaluateMotionItem hides callout at exact end boundary");
+
+    // Portrait layout metrics & narrow-width shrink warning without truncation
+    const longPortrait = evaluateMotionItem(
+      { ...item, text: "A Very Long Callout Headline Near Forty Eight Chr", position: { x: 0.94, y: 0.18 } },
+      3.0,
+      { width: 720, height: 1280 }
+    );
+    assert(longPortrait.metrics.baseLeftPx + longPortrait.metrics.plateWidthPx <= 720, "Plate clamps within 720px portrait width safe margins");
+    assert(Boolean(longPortrait.metrics.fontScaleWarning) && longPortrait.metrics.fontSizePx < 24, "Long text shrinks font instead of truncating");
+
+    // Validation errors: unknown prop, invalid hex, fade > duration, exceeds timeline
+    const badErrs = validateMotionItem(
+      {
+        id: "bad_1",
+        kind: "callout",
+        preset: "key-idea-v1",
+        start: 10,
+        duration: 4,
+        text: "Bad Callout",
+        position: { x: 0.5, y: 0.5 },
+        style: { textColor: "red", accentColor: "#f5c451", backgroundColor: "#111613" },
+        animation: { enterMs: 3000, exitMs: 2000 },
+        extraField: true
+      },
+      { sequenceDuration: 12 }
+    );
+    assert(badErrs.length >= 4, "validateMotionItem rejects unknown fields, invalid hex, oversized fade, and sequence overflow");
+
+    // RenderPlan snapshot preserves & validates motionItems
+    const rPlan = createRenderPlanFromTimeline(withCallout);
+    assert(rPlan.motionItems?.length === 1 && rPlan.motionItems[0].id === "mot_1", "RenderPlan snapshots motionItems");
+    assert(validateRenderPlan(rPlan).valid === true, "validateRenderPlan accepts valid motionItems");
+
+    // removeMotionItem removes cleanly
+    const removed = removeMotionItem(withCallout, "mot_1");
+    assert(removed.settings.motionItems === undefined, "removeMotionItem cleans up empty motionItems array");
+
+    // Shorts derivation remaps overlapping motion items
+    const shortsRes = deriveShortsFromEditedTimeline(
+      withCallout,
+      new Map([["asset_m1", {
+        assetId: "asset_m1",
+        language: "en",
+        duration: 12,
+        text: "First important feature explained clearly.",
+        segments: [
+          { id: 0, start: 0.5, end: 4.5, text: "First important feature explained clearly." },
+          { id: 5.0, end: 9.0, text: "Second segment follows cleanly right here." }
+        ],
+        createdAt: new Date().toISOString()
+      }]]),
+      { maxShorts: 1, minDuration: 2.0, maxDuration: 10 }
+    );
+    assert(shortsRes.shorts.length === 1 && (shortsRes.shorts[0].timeline.settings.motionItems?.length ?? 0) === 1, "Derived portrait Short inherits remapped overlapping motionItems");
+  }
+
+  console.log("\n[Beat Projection & Snapping Suite]");
+  {
+    let bTl = createEmptyTimeline({ projectId: "proj_beat", id: "tl_beat" });
+    bTl = addTrack(bTl, { id: "tr_music", name: "Music", type: "audio", role: "music" });
+    bTl = addClip(bTl, { id: "mclip_1", assetId: "song_1", trackId: "tr_music", sourceStart: 2.0, sourceEnd: 6.0, timelineStart: 4.0 });
+    const srcBeats = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5];
+    const projected = projectSourceBeatsToTimeline(bTl, "song_1", srcBeats);
+    // Only source beats in [2.0, 6.0) map -> 2.5->4.5, 3.5->5.5, 4.5->6.5, 5.5->7.5
+    assert(projected.length === 4, `Projecting beats clips outside [sourceStart, sourceEnd) (got ${projected.length})`);
+    assert(projected[0].timelineTime === 4.5 && projected[3].timelineTime === 7.5, "Projected beat times honor sourceStart & timelineStart offset");
+
+    // Disabled music track yields zero markers
+    const disabledTl: Timeline = {
+      ...bTl,
+      tracks: bTl.tracks.map((t) => ({ ...t, enabled: false }))
+    };
+    assert(projectSourceBeatsToTimeline(disabledTl, "song_1", srcBeats).length === 0, "Disabled track hides projected beat markers");
+
+    // Snapping within threshold vs outside
+    const snapHit = snapTimeToVisibleBeats(4.59, projected, 0.12);
+    const snapMiss = snapTimeToVisibleBeats(4.8, projected, 0.12);
+    assert(snapHit.snapped === true && snapHit.time === 4.5, "snapTimeToVisibleBeats snaps within 120ms threshold");
+    assert(snapMiss.snapped === false && snapMiss.time === 4.8, "snapTimeToVisibleBeats ignores points outside threshold");
+  }
+
+  console.log("\n[Caption Phrase Segmentation & Presets Suite]");
+  {
+    assert(CAPTION_PRESETS.length === 5 && CAPTION_PRESETS.every((p) => validStylePatch(p.style)), "All 5 polished caption presets pass validStylePatch");
+
+    const wordCue = {
+      start: 1.0,
+      end: 6.0,
+      text: "Yukti cut deployment latency by 42%. Then we launched three Shorts.",
+      words: [
+        { word: "Yukti", start: 1.0, end: 1.3 },
+        { word: "cut", start: 1.32, end: 1.5 },
+        { word: "deployment", start: 1.52, end: 1.9 },
+        { word: "latency", start: 1.92, end: 2.2 },
+        { word: "by", start: 2.22, end: 2.35 },
+        { word: "42%.", start: 2.36, end: 2.8 },
+        { word: "Then", start: 3.4, end: 3.6 },
+        { word: "we", start: 3.62, end: 3.75 },
+        { word: "launched", start: 3.76, end: 4.1 },
+        { word: "three", start: 4.12, end: 4.4 },
+        { word: "Shorts.", start: 4.42, end: 5.0 }
+      ]
+    };
+    const phrases = segmentCaptionPhrases(wordCue, { maxLineChars: 24, maxPhraseChars: 42, pauseSplitSec: 0.42 });
+    assert(phrases.length >= 2, `Phrase segmentation splits sentence/pause boundary cleanly (got ${phrases.length})`);
+    assert(phrases.some((p) => p.text.includes("42%") && p.text.includes("Yukti")), "Preserves proper nouns and exact metrics verbatim");
+    assert(phrases.every((p) => p.words && p.words.length > 0), "Preserves exact aligned word timings per phrase");
+    assert(phrases.every((p) => p.text.split("\n").length <= 2), "Caps wrapped phrase display to max 2 lines");
+
+    // Without word timing -> splits cleanly without fabricating fake word timing
+    const lineOnlyPhrases = segmentCaptionPhrases({
+      start: 0,
+      end: 5,
+      text: "First point here is super important. Second point explains why it works."
+    });
+    assert(lineOnlyPhrases.length === 2 && lineOnlyPhrases.every((p) => p.words === undefined), "Line-only cue splits naturally without inventing word timings");
+  }
+
+  console.log("\n[Milestone A: Protected Ranges & Explicit Review Guards]");
+  {
+    const baseTl = createEmptyTimeline({ id: "tl_p0_guards", projectId: "proj_p0_guards" });
+    const lockedTl: Timeline = {
+      ...baseTl,
+      settings: {
+        ...baseTl.settings,
+        protectedRanges: [
+          {
+            id: "lock_open",
+            timelineStart: 0,
+            timelineEnd: 7,
+            reason: "Opening hook locked",
+            lockVideo: true,
+            lockAudio: true,
+            lockCaptions: true,
+            lockEffects: true
+          }
+        ]
+      }
+    };
+    const cloned = cloneTimeline(lockedTl);
+    assert(
+      cloned.settings.protectedRanges?.length === 1 &&
+      cloned.settings.protectedRanges[0].timelineEnd === 7 &&
+      areTimelinesEquivalent(lockedTl, cloned),
+      "cloneTimeline and areTimelinesEquivalent preserve protectedRanges deeply"
+    );
+    cloned.settings.protectedRanges![0].timelineEnd = 8;
+    assert(areTimelinesEquivalent(lockedTl, cloned) === false, "Mutating cloned protectedRange does not mutate original and breaks equivalence");
+
+    const addMotionGuard = planRequiresExplicitReview([{
+      id: "op_1",
+      type: "add_motion_item",
+      description: "Add graphic",
+      timeRange: { timelineStart: 1.0 },
+      params: { text: "Hello", duration: 2.0 }
+    }], baseTl);
+    assert(addMotionGuard.required === true, "add_motion_item requires explicit approval");
+
+    const silenceGuard = planRequiresExplicitReview([{
+      id: "op_2",
+      type: "remove_silence",
+      description: "Remove pause",
+      timeRange: { timelineStart: 2, timelineEnd: 4 },
+      params: {}
+    }], baseTl);
+    assert(silenceGuard.required === true, "remove_silence requires explicit approval");
+
+    const multiOpGuard = planRequiresExplicitReview([
+      { id: "o1", type: "move_clip", description: "Move 1", clipId: "c1", timeRange: { timelineStart: 1 }, params: {} },
+      { id: "o2", type: "move_clip", description: "Move 2", clipId: "c2", timeRange: { timelineStart: 3 }, params: {} },
+      { id: "o3", type: "move_clip", description: "Move 3", clipId: "c3", timeRange: { timelineStart: 5 }, params: {} }
+    ], baseTl);
+    assert(multiOpGuard.required === true, ">=3 operations require explicit approval");
+
+    const lockGuard = planRequiresExplicitReview([{
+      id: "op_lock",
+      type: "move_clip",
+      description: "Move inside lock",
+      clipId: "c1",
+      timeRange: { timelineStart: 2.0, timelineEnd: 4.0 },
+      params: {}
+    }], lockedTl);
+    assert(lockGuard.required === true, "Operations overlapping protectedRanges require explicit approval");
+
+    const benignCheck = planRequiresExplicitReview([{
+      id: "op_ok",
+      type: "trim_clip",
+      description: "Small trim",
+      clipId: "c1",
+      timeRange: { timelineStart: 9.0, timelineEnd: 12.0 },
+      params: {}
+    }], lockedTl);
+    assert(benignCheck.required === false, "Single non-destructive trim outside protectedRanges does not require extra guard");
+
+    console.log("\n[Milestone B: insert_source_range Shared Execution]");
+    let insTl = addTrack(baseTl, { id: "tr_ins_v", name: "Video 1", type: "video", index: 0 });
+    insTl = addClip(insTl, {
+      id: "c_ins_0",
+      assetId: videoAsset.id,
+      trackId: "tr_ins_v",
+      sourceStart: 0,
+      sourceEnd: 10,
+      timelineStart: 0
+    }, { assets: [videoAsset] });
+    const insRes = executeEditingPlan(
+      insTl,
+      {
+        operations: [
+          {
+            id: "op_ins_ripple",
+            type: "insert_source_range",
+            trackId: "tr_ins_v",
+            assetId: videoAsset.id,
+            timeRange: { sourceStart: 12, sourceEnd: 17, timelineStart: 0 },
+            params: { ripple: true, newClipId: "c_ins_new" },
+            description: "Ripple-insert hook beat at 0s"
+          }
+        ]
+      },
+      { assets: [videoAsset] }
+    );
+    assert(
+      insRes.success === true &&
+      insRes.timeline.tracks[0].clips.length === 2 &&
+      insRes.timeline.tracks[0].clips.some((c) => c.id === "c_ins_new" && c.timelineStart === 0 && c.sourceStart === 12) &&
+      insRes.timeline.tracks[0].clips.some((c) => c.id === "c_ins_0" && c.timelineStart === 5),
+      "insert_source_range with ripple shifts existing clip right by exact inserted duration"
+    );
+
+    const refAsset: MediaAsset = { ...videoAsset, id: "ast_ref_block", role: "reference" };
+    const refFail = executeEditingPlan(
+      insTl,
+      {
+        operations: [
+          {
+            id: "op_ins_ref",
+            type: "insert_source_range",
+            assetId: refAsset.id,
+            timeRange: { sourceStart: 0, sourceEnd: 3, timelineStart: 10 },
+            params: {},
+            description: "Attempt to insert reference asset"
+          }
+        ]
+      },
+      { assets: [videoAsset, refAsset] }
+    );
+    assert(refFail.success === false, "insert_source_range rejects reference-only assets strictly");
+
+    console.log("\n[Milestone C: Numeric Unit Gluing & Caption/Motion Collision Avoidance]");
+    const metricCue = {
+      start: 0,
+      end: 6,
+      text: "Our platform saved teams 15 lakh rupees and boosted retention 35 percent cleanly",
+      words: [
+        { word: "Our", start: 0.0, end: 0.2 },
+        { word: "platform", start: 0.2, end: 0.6 },
+        { word: "saved", start: 0.6, end: 0.9 },
+        { word: "teams", start: 0.9, end: 1.2 },
+        { word: "15", start: 1.2, end: 1.5 },
+        { word: "lakh", start: 1.5, end: 1.8 },
+        { word: "rupees", start: 1.8, end: 2.2 },
+        { word: "and", start: 2.2, end: 2.5 },
+        { word: "boosted", start: 2.5, end: 2.9 },
+        { word: "retention", start: 2.9, end: 3.4 },
+        { word: "35", start: 3.4, end: 3.7 },
+        { word: "percent", start: 3.7, end: 4.2 },
+        { word: "cleanly", start: 4.2, end: 4.8 }
+      ]
+    };
+    const metricPhrases = segmentCaptionPhrases(metricCue, { maxPhraseChars: 24, maxLineChars: 18 });
+    assert(
+      metricPhrases.every((p) => !/(?:^|\s|\n)15$/.test(p.text.trim()) && !/(?:^|\s|\n)35$/.test(p.text.trim())) &&
+      metricPhrases.some((p) => p.text.includes("15 lakh")) &&
+      metricPhrases.some((p) => p.text.includes("35 percent")),
+      `segmentCaptionPhrases keeps '15 lakh' & '35 percent' together across cues and line breaks (${JSON.stringify(metricPhrases.map((p) => p.text))})`
+    );
+
+    const lowCallout = {
+      id: "mot_c_col",
+      kind: "callout" as const,
+      preset: "key-idea-v1" as const,
+      start: 1.0,
+      duration: 2.5,
+      text: "Lower Graphic Collision Check",
+      position: { x: 0.5, y: 0.82 },
+      style: { textColor: "#f8fafc", accentColor: "#f5c451", backgroundColor: "#111613" },
+      animation: { enterMs: 220, exitMs: 180 }
+    };
+    assert(motionOverlapsCaptionBand(lowCallout, 82, { width: 1080, height: 1920 }) === true, "Detects graphic colliding with active subtitle band at y=82%");
+    const safeY = resolveCollisionFreeMotionY(lowCallout, 82, { width: 1080, height: 1920 });
+    assert(
+      safeY <= 0.25 &&
+      motionOverlapsCaptionBand({ ...lowCallout, position: { x: 0.5, y: safeY } }, 82, { width: 1080, height: 1920 }) === false,
+      `resolveCollisionFreeMotionY shifts colliding graphic cleanly clear of subtitle zone (y=${safeY})`
+    );
+
+    console.log("\n[Milestone D: Five Motion Graphic Presets End-to-End]");
+    let m5Tl = addTrack(baseTl, { id: "tr_m5_v", name: "Video 1", type: "video", index: 0 });
+    m5Tl = addClip(m5Tl, { id: "c_m5_0", assetId: videoAsset.id, trackId: "tr_m5_v", sourceStart: 0, sourceEnd: 20, timelineStart: 0 }, { assets: [videoAsset] });
+    const presetPlanOps = SUPPORTED_MOTION_PRESETS.map((preset, idx) => ({
+      id: `op_m5_${idx}`,
+      type: "add_motion_item" as const,
+      timeRange: { timelineStart: 1.0 + idx * 3.5 },
+      params: {
+        motionId: `mot_m5_${idx}`,
+        preset,
+        duration: 2.2,
+        text: `${getMotionPresetMeta(preset).label}: 42%`
+      },
+      description: `Add ${preset} graphic`
+    }));
+    const m5Res = executeEditingPlan(m5Tl, { operations: presetPlanOps }, { assets: [videoAsset] });
+    assert(
+      m5Res.success === true &&
+      m5Res.timeline.settings.motionItems?.length === 5 &&
+      SUPPORTED_MOTION_PRESETS.every((p) => m5Res.timeline.settings.motionItems?.some((m) => m.preset === p)),
+      "executeEditingPlan supports all 5 motion graphic presets end-to-end"
+    );
+  }
+
   console.log(`\n=== Timeline Test Results: ${passed} passed, ${failed} failed ===`);
   if (failed > 0) {
     process.exit(1);
   }
 }
 
-try {
-  runTimelineTests();
-} catch (err) {
+runTimelineTests().catch((err) => {
   console.error("Test execution threw error:", err);
   process.exit(1);
-}
+});

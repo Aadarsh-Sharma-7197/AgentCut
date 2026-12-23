@@ -16,6 +16,46 @@ export const defaultCaptionStyle: CaptionStyle = {
   position:86, duration:320, outline:4, background:false
 };
 
+export interface CaptionStylePreset {
+  id: string;
+  label: string;
+  description: string;
+  style: CaptionStyle;
+}
+
+export const CAPTION_PRESETS: readonly CaptionStylePreset[] = [
+  {
+    id: "clean-documentary",
+    label: "Clean Documentary",
+    description: "Readable white subtitles over dark plate",
+    style: { look: "clean", entrance: "none", font: "Arial", color: "#ffffff", accent: "#ffdf56", size: 4.8, position: 88, duration: 240, outline: 4, background: true }
+  },
+  {
+    id: "creator-short",
+    label: "Creator Short",
+    description: "Verdana word highlight built for vertical Reels/Shorts",
+    style: { look: "highlight", entrance: "rise", font: "Verdana", color: "#ffffff", accent: "#ffdf56", size: 6.0, position: 78, duration: 280, outline: 5, background: false }
+  },
+  {
+    id: "minimal-product",
+    label: "Minimal Product",
+    description: "Crisp lower-third editorial captions",
+    style: { look: "rise", entrance: "rise", font: "Arial", color: "#f8fafc", accent: "#38bdf8", size: 4.4, position: 86, duration: 300, outline: 3, background: true }
+  },
+  {
+    id: "high-energy",
+    label: "High Energy",
+    description: "Bold pop entrance with crisp outline",
+    style: { look: "pop", entrance: "pop", font: "Verdana", color: "#ffffff", accent: "#f97316", size: 6.4, position: 74, duration: 220, outline: 6, background: false }
+  },
+  {
+    id: "educational",
+    label: "Educational",
+    description: "Georgia serif with green keyword highlight",
+    style: { look: "highlight", entrance: "rise", font: "Georgia", color: "#fefce8", accent: "#4ade80", size: 5.2, position: 84, duration: 300, outline: 4, background: true }
+  }
+] as const;
+
 export function validStylePatch(value: unknown): value is Partial<CaptionStyle> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const entries = Object.entries(value);

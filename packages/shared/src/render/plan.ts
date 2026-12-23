@@ -1,4 +1,5 @@
 import type { Timeline, Track, Clip } from "../timeline/types.js";
+import { cloneMotionItems } from "../timeline/motion.js";
 import { getClipDuration } from "../timeline/types.js";
 import type {
   RenderPlan,
@@ -36,6 +37,10 @@ export function createRenderPlanFromTimeline(
   const width = timeline.settings.width ?? 1920;
   const height = timeline.settings.height ?? 1080;
   const frameRate = timeline.settings.frameRate ?? 30;
+  const cropXOffset =
+    typeof timeline.settings.cropXOffset === "number" && Number.isFinite(timeline.settings.cropXOffset)
+      ? Math.max(-1, Math.min(1, timeline.settings.cropXOffset))
+      : undefined;
 
   const output: RenderOutputConfig = {
     ...DEFAULT_RENDER_OUTPUT_CONFIG,
@@ -114,10 +119,12 @@ export function createRenderPlanFromTimeline(
     captionStyleRanges:timeline.settings.captionStyleRanges,
     captionStyle: timeline.settings.captionStyle,
     captionEdits: timeline.settings.captionEdits,
+    ...(timeline.settings.motionItems?.length ? { motionItems: cloneMotionItems(timeline.settings.motionItems) } : {}),
     settings: {
       width,
       height,
-      frameRate
+      frameRate,
+      ...(cropXOffset !== undefined ? { cropXOffset } : {})
     },
     duration: Number(maxOutputDuration.toFixed(4)),
     videoClips,

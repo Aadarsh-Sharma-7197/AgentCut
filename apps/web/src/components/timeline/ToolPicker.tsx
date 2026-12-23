@@ -1,9 +1,9 @@
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import { AudioLines, Captions, Check, ChevronDown, Film, FolderOpen, SlidersHorizontal, Sparkles, WandSparkles, Blend } from "lucide-react";
+import { AudioLines, Captions, Check, ChevronDown, Film, FolderOpen, Layers, SlidersHorizontal, Sparkles, WandSparkles, Blend } from "lucide-react";
 import { Button } from "../ui/controls";
 
 const tools=[
-  ["agent","Edit agent",Sparkles],["source","Source tools",FolderOpen],["generate","Generate B-roll",Film],
+  ["agent","Edit agent",Sparkles],["graphics","Motion graphics",Layers],["source","Source tools",FolderOpen],["generate","Generate B-roll",Film],
   ["captions","Caption studio",Captions],["effects","Clip effects",WandSparkles],["cut","Cut transition",Blend],
   ["audio","Audio mixer",AudioLines],["inspector","Sequence inspector",SlidersHorizontal]
 ] as const;

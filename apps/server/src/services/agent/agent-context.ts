@@ -28,9 +28,22 @@ export interface EditorSnapshot {
   captionStyle?: import('@agentcut/shared').TimelineSettings['captionStyle'];
   selectedCaptionId?:number;
   captionCues?: {segmentId:number; start:number; end:number; text:string; wordTiming:boolean; style?:import('@agentcut/shared').CaptionEdit['style']}[];
+  motionItems?: {id:string; preset:string; start:number; duration:number; text:string}[];
+  selectedMotionItem?: import('@agentcut/shared').MotionItem;
+  selectedTimelineRange?: {start:number; end:number};
+  protectedRanges?: import('@agentcut/shared').ProtectedRange[];
   underlyingShot: {id: string; assetId: string; end: number} | null;
   mediaBin: {id: string; name: string; duration: number}[];
   clarification?: {instruction: string; question: string};
+}
+
+export interface AgentVisualFrame {
+  assetId: string;
+  sceneId: string;
+  sceneIndex: number;
+  representativeTimestamp: number;
+  mimeType: "image/jpeg";
+  dataBase64: string;
 }
 
 export interface AgentExecutionContext {
@@ -44,6 +57,7 @@ export interface AgentExecutionContext {
   readonly signal: AbortSignal;
   readonly startedAt: number;
   readonly events: AgentEvent[];
+  visualFrames?: AgentVisualFrame[];
 
   checkCancellation(): void;
   recordEvent(
@@ -64,6 +78,7 @@ export class DefaultAgentExecutionContext implements AgentExecutionContext {
   public readonly signal: AbortSignal;
   public readonly startedAt: number;
   public readonly events: AgentEvent[];
+  public visualFrames: AgentVisualFrame[] = [];
   private readonly onEventCallback?: (event: AgentEvent) => void;
 
   constructor(options: {

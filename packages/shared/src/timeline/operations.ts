@@ -81,6 +81,7 @@ export function createEmptyTimeline(
       ? params.tracks.map((t) => ({ ...t, clips: t.clips.map((c) => ({ ...c })) }))
       : [],
     settings: {
+      ...(params.settings?.cropXOffset !== undefined ? {cropXOffset:params.settings.cropXOffset} : {}),
       frameRate: params.settings?.frameRate ?? 30,
       width: params.settings?.width ?? 1920,
       height: params.settings?.height ?? 1080

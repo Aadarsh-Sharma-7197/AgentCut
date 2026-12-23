@@ -6,6 +6,7 @@ import {
   findNextVideoClipAfterTime
 } from "@agentcut/shared";
 import { LayeredMonitor } from "./LayeredMonitor";
+import { MotionOverlay } from "./MotionOverlay";
 import { FloatingCaptionPreview } from "./FloatingCaptionPreview";
 import { getMediaStreamUrl } from "../../api/media";
 import { formatTimeCode } from "../../utils/timelineCalculations";
@@ -20,6 +21,7 @@ interface TimelinePreviewProps {
   onSeek: (time: number) => void;
   mediaAssets: MediaAsset[];
   frameRate?: number;
+  selectedMotionId?: string | null;
 }
 
 export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
@@ -31,7 +33,8 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
   onTogglePlay,
   onSeek,
   mediaAssets,
-  frameRate = 30
+  frameRate = 30,
+  selectedMotionId
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
@@ -373,7 +376,13 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
         </div>
       )}
 
-      <div className="video-player-wrapper preview-screen-wrapper">
+      <div className="video-player-wrapper preview-screen-wrapper"
+        data-portrait-fill={timeline?.settings.cropXOffset!==undefined && (timeline.settings.height??0)>(timeline.settings.width??0) || undefined}
+        style={timeline && (timeline.settings.height??0)>(timeline.settings.width??0) ? {
+          width:"auto",maxWidth:"100%",aspectRatio:timeline.settings.width+" / "+timeline.settings.height,
+          marginInline:"auto",alignSelf:"center",overflow:"hidden",
+          ...{"--portrait-position":(50+50*(timeline.settings.cropXOffset??0))+"%"}
+        }:undefined}>
         {isLoading && !layered && (
           <div className="preview-spinner-overlay">
             <div className="spinner"></div>
@@ -395,6 +404,8 @@ export const TimelinePreview: React.FC<TimelinePreviewProps> = ({
             setPlaybackError("Failed to stream video footage at current position.");
           }}
         />}
+
+        {timeline && <MotionOverlay timeline={timeline} time={currentTime} selectedMotionId={selectedMotionId} />}
 
         {timeline?.settings.floatingCaptions && <FloatingCaptionPreview projectId={projectId} timeline={timeline} time={currentTime} video={dialogue?.clip}/>}
 

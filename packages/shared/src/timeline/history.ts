@@ -1,5 +1,6 @@
 import type { Timeline } from "./types.js";
 import { validateTimeline, TimelineValidationError } from "./validation.js";
+import { cloneMotionItems } from "./motion.js";
 
 export const DEFAULT_MAX_HISTORY = 50;
 
@@ -10,15 +11,44 @@ export interface TimelineHistoryOptions {
 }
 
 /**
- * Creates a deep copy of a timeline to ensure snapshot immutability.
+ * Deeply clones a timeline object to guarantee pure immutability across
+ * history snapshots, undo/redo, and isolated execution passes.
  */
 export function cloneTimeline(timeline: Timeline): Timeline {
+  const settingsCopy = { ...timeline.settings };
+  if (settingsCopy.audioMix) {
+    settingsCopy.audioMix = { ...settingsCopy.audioMix };
+  }
+  if (settingsCopy.captionStyle) {
+    settingsCopy.captionStyle = { ...settingsCopy.captionStyle };
+  }
+  if (settingsCopy.captionStyleRanges) {
+    settingsCopy.captionStyleRanges = settingsCopy.captionStyleRanges.map((r) => ({
+      ...r,
+      style: { ...r.style }
+    }));
+  }
+  if (settingsCopy.captionEdits) {
+    settingsCopy.captionEdits = settingsCopy.captionEdits.map((e) => ({
+      ...e,
+      ...(e.style ? { style: { ...e.style } } : {})
+    }));
+  }
+  if (settingsCopy.motionItems) {
+    settingsCopy.motionItems = cloneMotionItems(settingsCopy.motionItems);
+  }
+  if (settingsCopy.protectedRanges) {
+    settingsCopy.protectedRanges = settingsCopy.protectedRanges.map((r) => ({ ...r }));
+  }
   return {
     ...timeline,
-    settings: { ...timeline.settings },
+    settings: settingsCopy,
     tracks: timeline.tracks.map((track) => ({
       ...track,
-      clips: track.clips.map((clip) => ({ ...clip }))
+      clips: track.clips.map((clip) => ({
+        ...clip,
+        ...(clip.effects ? { effects: { ...clip.effects } } : {})
+      }))
     }))
   };
 }
@@ -34,10 +64,13 @@ export function areTimelinesEquivalent(a: Timeline, b: Timeline): boolean {
     JSON.stringify(a.settings.captionStyle) !== JSON.stringify(b.settings.captionStyle) ||
     JSON.stringify(a.settings.audioMix) !== JSON.stringify(b.settings.audioMix) ||
     JSON.stringify(a.settings.captionEdits ?? []) !== JSON.stringify(b.settings.captionEdits ?? []) ||
+    JSON.stringify(a.settings.motionItems ?? []) !== JSON.stringify(b.settings.motionItems ?? []) ||
+    JSON.stringify(a.settings.protectedRanges ?? []) !== JSON.stringify(b.settings.protectedRanges ?? []) ||
     Boolean(a.settings.monochrome) !== Boolean(b.settings.monochrome) ||
     Boolean(a.settings.dipToBlack) !== Boolean(b.settings.dipToBlack) ||
     Boolean(a.settings.slowPushIn) !== Boolean(b.settings.slowPushIn) ||
     Boolean(a.settings.floatingCaptions) !== Boolean(b.settings.floatingCaptions) ||
+    a.settings.cropXOffset !== b.settings.cropXOffset ||
     a.settings.frameRate !== b.settings.frameRate ||
     a.settings.width !== b.settings.width ||
     a.settings.height !== b.settings.height

@@ -22,6 +22,9 @@ export interface TimelineSettings {
   frameRate: number; // Frames per second (e.g. 24, 25, 30, 60)
   width?: number;    // Canvas width in pixels (e.g. 1920)
   height?: number;   // Canvas height in pixels (e.g. 1080)
+  cropXOffset?: number; // Horizontal framing pan (-1 to 1) for portrait sequences
+  motionItems?: import("./motion.js").MotionItem[];
+  protectedRanges?: import("../agent/creative-brief.js").ProtectedRange[];
 }
 
 export type CutTransition = "cut" | "dissolve" | "wipe" | "slide" | "dipBlack" | "dipWhite";

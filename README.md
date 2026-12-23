@@ -2,9 +2,9 @@
 
 **Describe a video edit in plain English, review the proposed changes, then fine-tune the cut on a multi-track timeline.** AgentCut keeps the original media intact. The project stays editable after export.
 
-[Current editor source](https://github.com/Aadarsh-Sharma-7197/AgentCut/tree/codex/agentcut-first-cut) · [Run locally](#run-locally) · [Planner tests](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/agent/creative-planner.test.ts) · [Deployment guide](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/deploy/README.md)
+[Current editor source](apps/web/src) · [Run locally](#run-locally) · [Planner tests](apps/server/src/services/agent/creative-planner.test.ts) · [Deployment guide](deploy/README.md)
 
-![AgentCut editor with the media library, video preview, AI sidebar and multi-track timeline](https://raw.githubusercontent.com/Aadarsh-Sharma-7197/AgentCut/382453f532a0b5e16bf22238e9b486c26e11b5d4/docs/screenshots/editor-workspace.png)
+![AgentCut editor with the media library, video preview, AI sidebar and multi-track timeline](docs/screenshots/editor-workspace.png)
 
 ## From a recording to a first cut
 
@@ -20,9 +20,9 @@ The agent can combine operations supported by the editor. Shot selection depends
 <details>
 <summary>Explore the project dashboard and interactive demo</summary>
 
-![Project selection in AgentCut Studio](https://raw.githubusercontent.com/Aadarsh-Sharma-7197/AgentCut/382453f532a0b5e16bf22238e9b486c26e11b5d4/docs/screenshots/studio-dashboard.png)
+![Project selection in AgentCut Studio](docs/screenshots/studio-dashboard.png)
 
-![Interactive editing demo with framing and caption controls](https://raw.githubusercontent.com/Aadarsh-Sharma-7197/AgentCut/382453f532a0b5e16bf22238e9b486c26e11b5d4/docs/screenshots/demo.png)
+![Interactive editing demo with framing and caption controls](docs/screenshots/demo.png)
 
 </details>
 
@@ -32,20 +32,20 @@ The timeline is the shared representation for manual edits, AI proposals and exp
 
 | Stage | Implementation | Where to look |
 | --- | --- | --- |
-| Ingest | The browser uploads media in resumable parts using signed URLs. Private object storage holds the original files. | [Upload client](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/web/src/api/media.ts) · [S3 adapter](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/object-storage.service.ts) |
-| Analyze | FFmpeg and a Python worker extract audio, locate scenes and transcribe speech. Beat analysis can guide cutaway timing. | [Transcription](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/transcription-worker/worker.py) · [Beat detection](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/transcription-worker/beat_analysis.py) |
-| Plan | The planner considers transcript timing, source footage and locked ranges. Unsupported operations are checked against the editor’s capabilities. | [Creative planner](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/agent/creative-planner.service.ts) · [Validation](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/agent/plan-validator.ts) |
-| Edit | React displays clips, captions, motion graphics and audio layers. Shared TypeScript code applies operations and tracks undo and redo. | [Timeline UI](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/web/src/components/timeline/TimelineEditor.tsx) · [Execution](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/packages/shared/src/timeline/execution.ts) · [History](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/packages/shared/src/timeline/history.ts) |
-| Render | Express queues work with BullMQ and Redis. FFmpeg renders the timeline while the browser receives progress over WebSockets. | [Queues](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/queues/bullmq.service.ts) · [Render pipeline](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/render-pipeline.service.ts) |
+| Ingest | The browser uploads media in resumable parts using signed URLs. Private object storage holds the original files. | [Upload client](apps/web/src/api/media.ts) · [S3 adapter](apps/server/src/services/object-storage.service.ts) |
+| Analyze | FFmpeg and a Python worker extract audio, locate scenes and transcribe speech. Beat analysis can guide cutaway timing. | [Transcription](apps/transcription-worker/worker.py) · [Beat detection](apps/transcription-worker/beat_analysis.py) |
+| Plan | The planner considers transcript timing, source footage and locked ranges. Unsupported operations are checked against the editor’s capabilities. | [Creative planner](apps/server/src/services/agent/creative-planner.service.ts) · [Validation](apps/server/src/services/agent/plan-validator.ts) |
+| Edit | React displays clips, captions, motion graphics and audio layers. Shared TypeScript code applies operations and tracks undo and redo. | [Timeline UI](apps/web/src/components/timeline/TimelineEditor.tsx) · [Execution](packages/shared/src/timeline/execution.ts) · [History](packages/shared/src/timeline/history.ts) |
+| Render | Express queues work with BullMQ and Redis. FFmpeg renders the timeline while the browser receives progress over WebSockets. | [Queues](apps/server/src/queues/bullmq.service.ts) · [Render pipeline](apps/server/src/services/render-pipeline.service.ts) |
 
-**One design decision worth inspecting** is what happens when the music analysis is unreliable. The planner preserves the proposed shot timing instead of snapping clips to uncertain beats. The [planner tests](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/src/services/agent/creative-planner.test.ts) also cover overlapping shots and preserving locked frames, effects and audio across revisions.
+**One design decision worth inspecting** is what happens when the music analysis is unreliable. The planner preserves the proposed shot timing instead of snapping clips to uncertain beats. The [planner tests](apps/server/src/services/agent/creative-planner.test.ts) also cover overlapping shots and preserving locked frames, effects and audio across revisions.
 
 ## Run locally
 
-The full editor and deployment files are on `codex/agentcut-first-cut`. The default branch contains an earlier application build.
+The default branch includes the editor, media workers and deployment configuration.
 
 ```bash
-git clone --branch codex/agentcut-first-cut https://github.com/Aadarsh-Sharma-7197/AgentCut.git
+git clone https://github.com/Aadarsh-Sharma-7197/AgentCut.git
 cd AgentCut
 ```
 
@@ -68,7 +68,7 @@ npm ci
 cp apps/server/.env.example apps/server/.env
 ```
 
-Edit the [server environment file](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/apps/server/.env.example) with your local database, queue and storage settings. Configure the bucket for browser uploads from `http://localhost:3000`. Clear the example Gemini key for manual editing or supply your own key for AI planning. Google sign-in is optional.
+Edit the [server environment file](apps/server/.env.example) with your local database, queue and storage settings. Configure the bucket for browser uploads from `http://localhost:3000`. Clear the example Gemini key for manual editing or supply your own key for AI planning. Google sign-in is optional.
 
 For transcription and beat analysis, create the worker environment with Python 3.11.
 
@@ -95,4 +95,4 @@ npm test -w @agentcut/shared
 node --import tsx --test apps/server/src/services/agent/creative-planner.test.ts apps/server/src/services/readiness.test.ts
 ```
 
-The [single-host deployment](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/deploy/compose.yaml) runs the app, MongoDB, Redis and Caddy on AWS EC2 with private S3 storage. The checked-in configuration restricts access to a reviewer IP and runs one render at a time. The [release checklist](https://github.com/Aadarsh-Sharma-7197/AgentCut/blob/382453f532a0b5e16bf22238e9b486c26e11b5d4/docs/release-checks.md) covers export fidelity, interrupted uploads, worker recovery and load testing.
+The [single-host deployment](deploy/compose.yaml) runs the app, MongoDB, Redis and Caddy on AWS EC2 with private S3 storage. The checked-in configuration restricts access to a reviewer IP and runs one render at a time. The [release checklist](docs/release-checks.md) covers export fidelity, interrupted uploads, worker recovery and load testing.

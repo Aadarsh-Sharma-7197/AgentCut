@@ -3,6 +3,8 @@ import { spawn, ChildProcess } from "child_process";
 import fs from "fs";
 import { getDB } from "../config/db.js";
 import { resolveAssetAnalysisAudioPath } from "../config/storage.js";
+import { analysisAudioObjectKey, ensureLocalObject } from "./object-storage.service.js";
+import { publishProjectEvent } from "../queues/events.js";
 import {
   SilenceDetectionDocument,
   toSilenceDetectionDTO
@@ -223,8 +225,11 @@ export async function detectSilence(
     );
   }
 
-  // 4. Verify physical audio.wav exists on disk
+  // 4. Ensure physical audio.wav exists locally (hydrated from S3 if needed)
   const audioWavPath = resolveAssetAnalysisAudioPath(projectId, assetId);
+  try {
+    await ensureLocalObject(analysisAudioObjectKey(projectId, assetId), audioWavPath);
+  } catch {}
   if (!fs.existsSync(audioWavPath)) {
     throw new Error(
       "Audio extraction artifact (audio.wav) was not found on disk. Please extract audio before detecting silence."
@@ -398,6 +403,7 @@ export async function detectSilence(
             throw new Error("Failed to retrieve updated silence detection record from database.");
           }
 
+          void publishProjectEvent({ type: "analysis:update", projectId, assetId, modality: "silence", status: "completed" });
           resolve(toSilenceDetectionDTO(updatedDoc));
         } catch (parseErr) {
           const errMsg = `Failed to process silence detection output: ${parseErr instanceof Error ? parseErr.message : "Unknown error"}`;
@@ -405,6 +411,7 @@ export async function detectSilence(
             { projectId, assetId },
             { $set: { status: "failed", error: errMsg, updatedAt: new Date() } }
           );
+          void publishProjectEvent({ type: "analysis:update", projectId, assetId, modality: "silence", status: "failed", error: errMsg });
           reject(new Error(errMsg));
         }
       });

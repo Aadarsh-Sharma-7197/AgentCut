@@ -16,6 +16,26 @@ export interface CreateProjectDTO {
   name: string;
 }
 
+export type MediaAssetRole = "main" | "cutaway" | "soundtrack" | "reference";
+
+export const MEDIA_ASSET_ROLES: readonly MediaAssetRole[] = [
+  "main",
+  "cutaway",
+  "soundtrack",
+  "reference"
+] as const;
+
+export function isMediaAssetRole(value: unknown): value is MediaAssetRole {
+  return typeof value === "string" && (MEDIA_ASSET_ROLES as readonly string[]).includes(value);
+}
+
+export interface AssetRights {
+  rightsHolder?: string;
+  license?: string;
+  attributionRequired?: boolean;
+  sourceUrl?: string;
+}
+
 export interface MediaAsset {
   id: string;
   projectId: string;
@@ -29,6 +49,10 @@ export interface MediaAsset {
   videoCodec: string;
   audioCodec: string | null;
   format: string;
+  role?: MediaAssetRole;
+  excludeFromExport?: boolean;
+  rights?: AssetRights;
+  notes?: string;
   createdAt: string;
 }
 

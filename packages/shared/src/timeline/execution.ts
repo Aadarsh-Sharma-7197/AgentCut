@@ -6,6 +6,7 @@ import {
   trimClip,
   moveClip,
   deleteClip,
+  addClip,
   addBrollOverlay,
   addMusicBed,
   generateId
@@ -15,6 +16,7 @@ import {defaultAudioMix,validAudioMix} from "./audio-mix.js";
 import { cutDuration, setClipEffects } from "./clip-effects.js";
 import { validStylePatch } from "./caption-style.js";
 import { checkCaptionTiming, withCaptionEdit } from "./captions.js";
+import { addMotionItem, updateMotionItem, removeMotionItem, getMotionPresetMeta, SUPPORTED_MOTION_PRESETS, type MotionPreset } from "./motion.js";
 import type { TranscriptData } from "../analysis/types.js";
 import type { MediaAsset } from "../index.js";
 import type {
@@ -43,6 +45,11 @@ export interface ExecuteEditingPlanOptions {
   assets?: MediaAsset[] | Map<string, MediaAsset>;
   idGenerator?: () => string;
   transcripts?: Map<string, TranscriptData>;
+}
+
+export interface ExecuteEditingPlanAsyncOptions extends ExecuteEditingPlanOptions {
+  chunkSize?: number;
+  onProgress?: (applied: number, total: number) => void;
 }
 
 function findClipInTimeline(
@@ -478,6 +485,90 @@ function executeRemoveSilence(
   return nextTimeline;
 }
 
+function executeInsertSourceRange(
+  timeline: Timeline,
+  op: ProposedOperation,
+  options?: ExecuteEditingPlanOptions
+): Timeline {
+  const assetId = op.assetId || (typeof op.params?.assetId === "string" ? op.params.assetId.trim() : "");
+  const { sourceStart, sourceEnd, timelineStart } = op.timeRange ?? {};
+  if (
+    !assetId ||
+    typeof sourceStart !== "number" ||
+    typeof sourceEnd !== "number" ||
+    typeof timelineStart !== "number" ||
+    !Number.isFinite(sourceStart) ||
+    !Number.isFinite(sourceEnd) ||
+    !Number.isFinite(timelineStart) ||
+    sourceStart < 0 ||
+    sourceEnd <= sourceStart ||
+    timelineStart < 0
+  ) {
+    throw new Error("insert_source_range requires assetId and valid sourceStart < sourceEnd and timelineStart >= 0.");
+  }
+
+  const assetsMap = options?.assets instanceof Map
+    ? options.assets
+    : options?.assets
+      ? new Map(options.assets.map((a) => [a.id, a]))
+      : undefined;
+  const asset = assetsMap?.get(assetId);
+  if (asset) {
+    if (asset.role === "reference" || asset.excludeFromExport) {
+      throw new Error(`Reference or excluded asset '${asset.originalName}' cannot be inserted into the timeline.`);
+    }
+    if (!asset.videoCodec) {
+      throw new Error(`Asset '${asset.originalName}' does not have a video stream for insert_source_range.`);
+    }
+  }
+
+  const targetTrack =
+    (op.trackId ? timeline.tracks.find((t) => t.id === op.trackId) : undefined) ??
+    timeline.tracks.find((t) => t.type === "video" && !t.role && t.enabled !== false) ??
+    timeline.tracks.find((t) => t.type === "video");
+  if (!targetTrack) {
+    throw new Error("Target video track not found for insert_source_range.");
+  }
+
+  let next = timeline;
+  const dur = Math.round((sourceEnd - sourceStart) * 1000) / 1000;
+  if (op.params?.ripple === true) {
+    const toShift = targetTrack.clips
+      .filter((c) => c.timelineStart >= timelineStart - 0.001)
+      .sort((a, b) => b.timelineStart - a.timelineStart);
+    for (const c of toShift) {
+      next = moveClip(
+        next,
+        c.id,
+        Math.round((c.timelineStart + dur) * 1000) / 1000,
+        undefined,
+        options
+      );
+    }
+  }
+
+  const newClipId =
+    typeof op.params?.newClipId === "string" && op.params.newClipId.trim()
+      ? op.params.newClipId.trim()
+      : options?.idGenerator
+        ? options.idGenerator()
+        : generateId();
+
+  return addClip(
+    next,
+    {
+      id: newClipId,
+      trackId: targetTrack.id,
+      assetId,
+      sourceStart: Math.round(sourceStart * 1000) / 1000,
+      sourceEnd: Math.round(sourceEnd * 1000) / 1000,
+      timelineStart: Math.round(timelineStart * 1000) / 1000,
+      ...(typeof op.params?.name === "string" && op.params.name.trim() ? { name: op.params.name.trim() } : {})
+    },
+    options
+  );
+}
+
 /**
  * Deterministically executes a validated editing plan sequentially against an in-memory clone of a timeline.
  * 
@@ -552,8 +643,10 @@ export function executeEditingPlan(
           for (const key of ["dialogue","music","fadeIn","fadeOut"] as const) {
             if (typeof op.params[key] === "number") mix[key]=op.params[key];
           }
-          if (typeof op.params.duck==="boolean") mix.duck=op.params.duck;
-          if (!validAudioMix(mix)) throw new Error("Invalid mix levels or fades.");
+          if (typeof op.params.duck === "boolean") mix.duck = op.params.duck;
+        if (typeof op.params.noiseReduction === "boolean") mix.noiseReduction = op.params.noiseReduction;
+        if (typeof op.params.normalizeLoudness === "boolean") mix.normalizeLoudness = op.params.normalizeLoudness;
+        if (!validAudioMix(mix)) throw new Error("Invalid mix levels or fades.");
           if (op.params.duck === true) {
             const tracks=workingTimeline.tracks.filter(t=>t.enabled && !t.role && t.clips.length);
             const audio=tracks.filter(t=>t.type==="audio");
@@ -608,7 +701,12 @@ export function executeEditingPlan(
           if (!op.assetId || sourceStart === undefined || sourceEnd === undefined || timelineStart === undefined) {
             throw new Error("B-roll needs an imported asset, source in/out points and a timeline position.");
           }
-          workingTimeline = addBrollOverlay(workingTimeline, {id: options?.idGenerator?.() ?? generateId(),
+          const seconds=op.params.dissolveSeconds;
+          if(seconds!==undefined && (typeof seconds!=="number" || !Number.isFinite(seconds) || seconds<0 || seconds>2))
+            throw new Error("B-roll dissolve must be between zero and two seconds.");
+          workingTimeline = addBrollOverlay(workingTimeline, {
+            ...(typeof seconds==="number" && seconds>0 ? {effects:{monochrome:0,fadeIn:0,fadeOut:0,transition:"dissolve" as const,transitionSeconds:seconds}} : {}),
+            id: options?.idGenerator?.() ?? generateId(),
             assetId: op.assetId, sourceStart, sourceEnd, timelineStart}, options);
           break;
         }
@@ -617,13 +715,79 @@ export function executeEditingPlan(
           if (op.params.captionStyle !== undefined && !validStylePatch(op.params.captionStyle)) throw new Error("Invalid caption style.");
           if(timelineStart!==undefined || timelineEnd!==undefined){
             const style=op.params.captionStyle;
-            if(!validStylePatch(style) || timelineStart===undefined || timelineEnd===undefined || !Number.isFinite(timelineStart) || !Number.isFinite(timelineEnd) || timelineStart<0 || timelineEnd<=timelineStart || timelineEnd>getTimelineDuration(workingTimeline)) throw new Error("Select a valid sequence range and caption style.");
-            const ranges=[...(workingTimeline.settings.captionStyleRanges ?? []),{start:timelineStart,end:timelineEnd,style}];
+            if(!validStylePatch(style) || timelineStart===undefined || timelineEnd===undefined || !Number.isFinite(timelineStart) || !Number.isFinite(timelineEnd) || timelineStart<0 || timelineEnd<=timelineStart || timelineEnd>getTimelineDuration(workingTimeline)+0.002) throw new Error("Select a valid sequence range and caption style.");
+            const clampedEnd = Math.min(timelineEnd, getTimelineDuration(workingTimeline));
+            const ranges=[...(workingTimeline.settings.captionStyleRanges ?? []),{start:timelineStart,end:clampedEnd,style}];
             workingTimeline.settings={...workingTimeline.settings,floatingCaptions:true,captionStyleRanges:ranges};
             break;
           }
           workingTimeline.settings = {...workingTimeline.settings, floatingCaptions:true,
             ...(validStylePatch(op.params.captionStyle) && {captionStyle:{...workingTimeline.settings.captionStyle,...op.params.captionStyle}})};
+          break;
+        }
+        case "add_motion_item": {
+          const p = op.params as Record<string, unknown>;
+          const start = typeof op.timeRange?.timelineStart === "number"
+            ? op.timeRange.timelineStart
+            : (typeof p.start === "number" ? p.start : undefined);
+          const duration = typeof p.duration === "number"
+            ? p.duration
+            : (typeof op.timeRange?.timelineStart === "number" && typeof op.timeRange?.timelineEnd === "number"
+              ? op.timeRange.timelineEnd - op.timeRange.timelineStart
+              : undefined);
+          if (start === undefined || typeof p.text !== "string") {
+            throw new Error("add_motion_item requires a valid start time and text.");
+          }
+          const presetRaw = typeof p.preset === "string" && (SUPPORTED_MOTION_PRESETS as readonly string[]).includes(p.preset)
+            ? (p.preset as MotionPreset)
+            : "key-idea-v1";
+          const presetMeta = getMotionPresetMeta(presetRaw);
+          workingTimeline = addMotionItem(workingTimeline, {
+            id: typeof p.motionId === "string" && p.motionId.trim() ? p.motionId.trim() : (options?.idGenerator?.() ?? generateId()),
+            kind: p.kind as "callout" | undefined,
+            preset: presetRaw,
+            start,
+            ...(duration !== undefined ? { duration } : {}),
+            text: p.text,
+            position: p.position && typeof p.position === "object"
+              ? (p.position as { x?: number; y?: number })
+              : presetMeta.defaultPosition,
+            style: p.style && typeof p.style === "object"
+              ? (p.style as { textColor?: string; accentColor?: string; backgroundColor?: string })
+              : presetMeta.defaultStyle,
+            animation: p.animation && typeof p.animation === "object"
+              ? (p.animation as { enterMs?: number; exitMs?: number })
+              : presetMeta.defaultAnimation
+          });
+          break;
+        }
+        case "update_motion_item": {
+          const p = op.params as Record<string, unknown>;
+          const motionId = typeof p.motionId === "string" ? p.motionId.trim() : "";
+          if (!motionId) {
+            throw new Error("update_motion_item requires a valid motionId.");
+          }
+          const start = typeof op.timeRange?.timelineStart === "number"
+            ? op.timeRange.timelineStart
+            : (typeof p.start === "number" ? p.start : undefined);
+          workingTimeline = updateMotionItem(workingTimeline, motionId, {
+            ...(p.preset !== undefined ? { preset: p.preset as MotionPreset } : {}),
+            ...(start !== undefined ? { start } : {}),
+            ...(typeof p.duration === "number" ? { duration: p.duration } : {}),
+            ...(typeof p.text === "string" ? { text: p.text } : {}),
+            ...(p.position && typeof p.position === "object" ? { position: p.position as { x?: number; y?: number } } : {}),
+            ...(p.style && typeof p.style === "object" ? { style: p.style as { textColor?: string; accentColor?: string; backgroundColor?: string } } : {}),
+            ...(p.animation && typeof p.animation === "object" ? { animation: p.animation as { enterMs?: number; exitMs?: number } } : {})
+          });
+          break;
+        }
+        case "remove_motion_item": {
+          const p = op.params as Record<string, unknown>;
+          const motionId = typeof p.motionId === "string" ? p.motionId.trim() : "";
+          if (!motionId) {
+            throw new Error("remove_motion_item requires a valid motionId.");
+          }
+          workingTimeline = removeMotionItem(workingTimeline, motionId);
           break;
         }
         case "split_clip": {
@@ -641,6 +805,10 @@ export function executeEditingPlan(
         }
         case "delete_clip": {
           workingTimeline = executeDeleteClip(workingTimeline, op, options);
+          break;
+        }
+        case "insert_source_range": {
+          workingTimeline = executeInsertSourceRange(workingTimeline, op, options);
           break;
         }
         case "remove_silence": {
@@ -685,6 +853,56 @@ export function executeEditingPlan(
       error: `Timeline invalid after executing plan: ${errDetails}`,
       failedOperationIndex: -1
     };
+  }
+
+  return {
+    success: true,
+    timeline: workingTimeline,
+    operationsApplied: plan.operations.length
+  };
+}
+
+/**
+ * Cooperative non-blocking variant of `executeEditingPlan` for large plans (500+ operations)
+ * that processes operations in bounded chunks and yields control to the event loop
+ * so interactive UI frame rendering remains responsive.
+ */
+export async function executeEditingPlanNonBlocking(
+  initialTimeline: Timeline,
+  plan: AgentEditingPlan,
+  options?: ExecuteEditingPlanAsyncOptions
+): Promise<ExecutionResult> {
+  if (!plan || !Array.isArray(plan.operations) || plan.operations.length === 0) {
+    return executeEditingPlan(initialTimeline, plan, options);
+  }
+
+  const chunkSize = Math.max(1, Math.floor(options?.chunkSize ?? 25));
+  let workingTimeline = cloneTimeline(initialTimeline);
+
+  for (let i = 0; i < plan.operations.length; i += chunkSize) {
+    const slice = plan.operations.slice(i, i + chunkSize);
+    const res = executeEditingPlan(
+      workingTimeline,
+      { ...plan, operations: slice },
+      options
+    );
+
+    if (!res.success) {
+      return {
+        ...res,
+        timeline: initialTimeline,
+        operationsApplied: i + res.operationsApplied,
+        failedOperationIndex: res.failedOperationIndex >= 0 ? i + res.failedOperationIndex : -1
+      };
+    }
+
+    workingTimeline = res.timeline;
+    const completed = Math.min(i + slice.length, plan.operations.length);
+    options?.onProgress?.(completed, plan.operations.length);
+
+    if (completed < plan.operations.length) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   return {

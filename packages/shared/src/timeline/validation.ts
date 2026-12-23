@@ -2,6 +2,7 @@ import { validAudioMix } from "./audio-mix.js";
 import { validClipEffects } from "./clip-effects.js";
 import { validStyleRange, validStylePatch } from "./caption-style.js";
 import { validCaptionEdit } from "./captions.js";
+import { validateMotionItems } from "./motion.js";
 import type { Timeline, Track, Clip, TrackType } from "./types.js";
 import type { MediaAsset } from "../index.js";
 
@@ -95,6 +96,17 @@ export function validateClip(
   // Track & Media Asset compatibility checks
   if (options?.track && options?.asset) {
     const { track, asset } = options;
+    if (asset.role === "reference" || asset.excludeFromExport === true) {
+      errors.push({
+        path: `${prefix}.assetId`,
+        message: `Reference asset '${asset.originalName}' is style-analysis only and cannot be placed on timeline or exported.`
+      });
+    } else if (asset.role === "soundtrack" && track.type !== "audio") {
+      errors.push({
+        path: `${prefix}.assetId`,
+        message: `Soundtrack asset '${asset.originalName}' can only be placed on an audio or music bed track.`
+      });
+    }
     if (track.type === "video") {
       if (!asset.videoCodec || asset.width <= 0 || asset.height <= 0) {
         errors.push({
@@ -239,6 +251,49 @@ export function validateTimeline(
   const edits = timeline.settings?.captionEdits;
   if (edits !== undefined && (!Array.isArray(edits) || !edits.every(validCaptionEdit))) {
     errors.push({path:"timeline.settings.captionEdits", message:"Invalid caption edits."});
+  }
+  if (timeline.settings?.motionItems !== undefined) {
+    let seqDur = 0;
+    if (Array.isArray(timeline.tracks)) {
+      for (const track of timeline.tracks) {
+        if (!Array.isArray(track.clips)) continue;
+        for (const clip of track.clips) {
+          if (typeof clip.timelineStart === "number" && typeof clip.sourceStart === "number" && typeof clip.sourceEnd === "number") {
+            const end = clip.timelineStart + Math.max(0, clip.sourceEnd - clip.sourceStart);
+            if (Number.isFinite(end) && end > seqDur) seqDur = end;
+          }
+        }
+      }
+    }
+    errors.push(...validateMotionItems(timeline.settings.motionItems, {
+      sequenceDuration: seqDur > 0 ? seqDur : undefined,
+      canvasWidth: timeline.settings.width ?? 1920,
+      canvasHeight: timeline.settings.height ?? 1080
+    }));
+  }
+  if (timeline.settings?.protectedRanges !== undefined) {
+    if (!Array.isArray(timeline.settings.protectedRanges)) {
+      errors.push({ path: "timeline.settings.protectedRanges", message: "protectedRanges must be an array." });
+    } else {
+      timeline.settings.protectedRanges.forEach((pr, idx) => {
+        if (
+          !pr ||
+          typeof pr.id !== "string" ||
+          !pr.id.trim() ||
+          typeof pr.timelineStart !== "number" ||
+          !Number.isFinite(pr.timelineStart) ||
+          pr.timelineStart < 0 ||
+          typeof pr.timelineEnd !== "number" ||
+          !Number.isFinite(pr.timelineEnd) ||
+          pr.timelineEnd <= pr.timelineStart
+        ) {
+          errors.push({
+            path: `timeline.settings.protectedRanges[${idx}]`,
+            message: "Invalid protected range timing or identifier."
+          });
+        }
+      });
+    }
   }
 
   // Build assets lookup map if provided
