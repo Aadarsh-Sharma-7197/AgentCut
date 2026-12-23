@@ -1,5 +1,9 @@
 # AgentCut
 
+**[▶ Live demo](https://agentcut.duckdns.org/#demo)** · [Open Studio](https://agentcut.duckdns.org/studio)
+
+Try the sample edit without an account, or sign in to work with your own footage.
+
 **Describe a video edit in plain English, review the proposed changes, then fine-tune the cut on a multi-track timeline.** AgentCut keeps the original media intact. The project stays editable after export.
 
 [Editing tools](#editing-tools) · [Architecture](#architecture) · [API](#api-map) · [Local setup](#run-locally) · [Configuration](#environment-variables) · [Tests](#verification) · [Deployment](#deployment) · [Troubleshooting](#troubleshooting)
